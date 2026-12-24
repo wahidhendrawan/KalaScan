@@ -1,5 +1,5 @@
 //! The CLI subcommands other than `serve`: `scan`, `user`, `sbom`, `import`,
-//! `deps`, `installed`, `diff`, `rules`, and the text report.
+//! `deps`, `installed`, `agent`, `diff`, `rules`, and the text report.
 
 use crate::*;
 use cli::UserAction;
@@ -212,9 +212,19 @@ pub(crate) async fn run_deps_command(
         );
     }
     if locked.is_empty() {
+        // A binary `bun.lockb` pins packages the guard does not read; name it
+        // rather than say there is no lockfile at all.
+        let bun_lockb = if path.join("bun.lockb").is_file() {
+            "; bun.lockb is Bun's binary lockfile and is not read: run `bun install \
+             --save-text-lockfile --frozen-lockfile --lockfile-only` (or `bun pm migrate`) \
+             to write bun.lock"
+        } else {
+            ""
+        };
         anyhow::bail!(
             "no package-lock.json, npm-shrinkwrap.json, yarn.lock, pnpm-lock.yaml, bun.lock, \
-             poetry.lock, Pipfile.lock, uv.lock, pdm.lock, pinned requirements.txt or Cargo.lock in {}",
+             poetry.lock, Pipfile.lock, uv.lock, pdm.lock, pylock.toml, pinned requirements.txt \
+             or Cargo.lock in {}{bun_lockb}",
             path.display()
         );
     }
@@ -500,7 +510,270 @@ pub(crate) async fn run_installed_command(
     Ok(())
 }
 
+/// `kalascan agent`: audit the AI-agent supply chain of a directory. Runs the
+/// same scan and keeps the findings on the agent surface, then adds the MCP,
+/// tool-descriptor and permission checks of `agent_audit`.
+pub(crate) async fn run_agent_command(
+    path: &std::path::Path,
+    format: &str,
+    fail_on_risk: Option<u8>,
+) -> anyhow::Result<()> {
+    if !path.is_dir() {
+        anyhow::bail!("{} is not a directory", path.display());
+    }
+    let req: ScanRequest = serde_json::from_value(serde_json::json!({
+        "repo_url": path.to_string_lossy(),
+        "check_cve": false,
+    }))?;
+    let scan = execute_scan(req).await?;
+    let report = crate::agent_audit::audit(path, &scan.rule_matches);
+    if format == "json" {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", agent_report_text(&report));
+    }
+    if let Some(threshold) = fail_on_risk {
+        if report.risk_score >= threshold {
+            eprintln!(
+                "kalascan agent: risk {} is at or above {}; failing the gate",
+                report.risk_score, threshold
+            );
+            std::process::exit(1);
+        }
+    }
+    Ok(())
+}
+
+/// The text report of `kalascan agent`.
+fn agent_report_text(report: &crate::agent_audit::AuditReport) -> String {
+    use std::fmt::Write as _;
+    let cut = |text: &str, max: usize| crate::scanner::truncate_on_char(text, max);
+    let mut out = String::new();
+    let _ = writeln!(out, "AI agent audit: {}", report.root);
+    let _ = writeln!(out, "Ruleset: {}", report.ruleset);
+    let parts: Vec<String> = report
+        .score_breakdown
+        .parts
+        .iter()
+        .map(|p| format!("{} {}", p.name, p.points))
+        .collect();
+    let _ = write!(out, "Risk: {} ({})", report.risk_score, report.risk_level);
+    if !parts.is_empty() {
+        let _ = write!(out, "   [{}]", parts.join(" + "));
+    }
+    out.push('\n');
+    let _ = writeln!(
+        out,
+        "Agent files: {}  MCP servers: {}  Tool descriptors: {}  Permission grants: {}  Findings: {}",
+        report.summary.files,
+        report.summary.mcp_servers,
+        report.summary.tools,
+        report.summary.permission_grants,
+        report.summary.findings
+    );
+    if !report.mcp_servers.is_empty() {
+        out.push_str("\nMCP SERVERS\n");
+        let _ = writeln!(
+            out,
+            "  {:<24} {:<8} {:<30} {:<7} CONFIG",
+            "NAME", "TRANSPORT", "PACKAGE", "PINNED"
+        );
+        for s in &report.mcp_servers {
+            let package = s.package.as_deref().unwrap_or(if s.url.is_some() {
+                "(remote)"
+            } else {
+                "(local)"
+            });
+            let pinned = match s.pinned {
+                Some(true) => "yes",
+                Some(false) => "NO",
+                None => "-",
+            };
+            let _ = writeln!(
+                out,
+                "  {:<24} {:<8} {:<30} {:<7} {}",
+                cut(&s.name, 24),
+                s.transport,
+                cut(package, 30),
+                pinned,
+                s.file
+            );
+            for signal in &s.signals {
+                let _ = writeln!(out, "    ! {signal}");
+            }
+        }
+    }
+    if !report.tools.is_empty() {
+        out.push_str("\nTOOL DESCRIPTORS\n");
+        let _ = writeln!(out, "  {:<26} {:<30} SIGNALS", "TOOL", "LOCATION");
+        for t in &report.tools {
+            let at = format!("{}:{}", t.file, t.line);
+            let signals = if t.signals.is_empty() {
+                "ok".to_string()
+            } else {
+                t.signals.join("; ")
+            };
+            let _ = writeln!(
+                out,
+                "  {:<26} {:<30} {}",
+                cut(&t.name, 26),
+                cut(&at, 30),
+                signals
+            );
+        }
+    }
+    if !report.permissions.is_empty() {
+        out.push_str("\nPERMISSION GRANTS\n");
+        let _ = writeln!(
+            out,
+            "  {:<14} {:<40} {:<30} SIGNAL",
+            "KIND", "VALUE", "FILE"
+        );
+        for g in &report.permissions {
+            let value = match g.subject.as_deref() {
+                Some(subject) => format!("{subject}: {}", g.value),
+                None => g.value.clone(),
+            };
+            let _ = writeln!(
+                out,
+                "  {:<14} {:<40} {:<30} {}",
+                g.kind,
+                cut(&value, 40),
+                cut(&g.file, 30),
+                g.finding.as_deref().unwrap_or("")
+            );
+        }
+    }
+    if !report.findings.is_empty() {
+        out.push_str("\nFINDINGS\n");
+        for f in &report.findings {
+            let _ = writeln!(
+                out,
+                "  {:<8} {}:{}  {}\n           {}",
+                f.finding.severity.to_uppercase(),
+                f.finding.file_path,
+                f.finding.line_number,
+                f.finding.matched_pattern,
+                crate::export::inert(&f.finding.context)
+            );
+        }
+    }
+    out
+}
+
+/// Whether a `-r` / `--requirement` file is a PEP 751 lockfile: named
+/// `pylock.toml` (or `pylock.<name>.toml`), or starting with `lock-version`.
+fn is_pylock(file: &str, text: &str) -> bool {
+    let name = std::path::Path::new(file)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let named = name == "pylock.toml" || (name.starts_with("pylock.") && name.ends_with(".toml"));
+    named
+        || text
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with('#'))
+            .is_some_and(|l| l.starts_with("lock-version"))
+}
+
+/// PDM's verb and its index: `pdm -p dir install` has project flags before it.
+fn pdm_verb(args: &[&str]) -> Option<(usize, &'static str)> {
+    const VERBS: &[&str] = &[
+        "add",
+        "build",
+        "cache",
+        "completion",
+        "config",
+        "export",
+        "fix",
+        "import",
+        "info",
+        "init",
+        "install",
+        "list",
+        "lock",
+        "outdated",
+        "plugin",
+        "publish",
+        "python",
+        "remove",
+        "run",
+        "search",
+        "self",
+        "show",
+        "sync",
+        "update",
+        "venv",
+    ];
+    let mut skip = false;
+    for (i, arg) in args.iter().enumerate() {
+        if skip {
+            skip = false;
+            continue;
+        }
+        if ["-p", "--project", "-L", "--lockfile"].contains(arg) {
+            skip = true;
+            continue;
+        }
+        if let Some(verb) = VERBS.iter().copied().find(|v| v == arg) {
+            return Some((i, verb));
+        }
+    }
+    None
+}
+
+/// A PDM install that would read a lockfile other than `pdm.lock` /
+/// `pylock.toml`, which the guard cannot audit.
+fn pdm_custom_lockfile(args: &[&str]) -> bool {
+    args.iter().any(|a| {
+        *a == "-L"
+            || *a == "--lockfile"
+            || a.starts_with("--lockfile=")
+            || (a.starts_with("-L") && a.len() > 2)
+    })
+}
+
+/// `pdm add` package arguments: the flags whose value is not one of them are
+/// known, so `-G dev` and `-S static_urls` do not become package names.
+fn pdm_positionals<'a>(args: &'a [&'a str]) -> Vec<&'a str> {
+    const VALUE_FLAGS: &[&str] = &[
+        "-G",
+        "--group",
+        "-L",
+        "--lockfile",
+        "-p",
+        "--project",
+        "-S",
+        "--strategy",
+        "--exclude-newer",
+        "--override",
+        "-o",
+        "--output",
+        "--python",
+        "--platform",
+        "--implementation",
+        "--abi",
+        "--venv",
+        "--config-setting",
+        "-C",
+    ];
+    let mut out = Vec::new();
+    let mut skip = false;
+    for arg in args {
+        if skip {
+            skip = false;
+        } else if VALUE_FLAGS.contains(arg) {
+            skip = true;
+        } else if !arg.starts_with('-') || *arg == "-" {
+            out.push(*arg);
+        }
+    }
+    out
+}
+
 /// What an install command would fetch, as scan targets, or `None` when the
+/// command installs nothing (`npm test`). An empty list means "whatever the
 /// command installs nothing (`npm test`). An empty list means "whatever the
 /// lockfile says" (`npm ci`, a bare `npm install`). Fails closed: a spec it
 /// cannot scan (alias, git, URL, path) or a command that installs something
@@ -622,6 +895,38 @@ fn install_targets(command: &[String]) -> anyhow::Result<Option<Vec<String>>> {
                 if let Some(file) = file {
                     let text = std::fs::read_to_string(file)
                         .map_err(|e| anyhow::anyhow!("cannot read {}: {}", file, e))?;
+                    // PEP 751: `pip install -r pylock.toml` installs what the
+                    // lockfile pins, so audit those entries directly.
+                    if is_pylock(file, &text) {
+                        let entries = lockfile::parse("pylock.toml", &text);
+                        if entries.is_empty() {
+                            return Err(anyhow::anyhow!(
+                                "kalascan guard cannot audit the pylock file {file}: it holds no \
+                                 packages it can read (lock-version must be 1.x); run the command \
+                                 without `kalascan guard --` to install anyway"
+                            ));
+                        }
+                        let skipped: Vec<_> = entries
+                            .iter()
+                            .filter(|p| p.skipped.is_some())
+                            .cloned()
+                            .collect();
+                        if !skipped.is_empty() {
+                            return Err(anyhow::anyhow!(
+                                "kalascan guard cannot scan {} of the packages in {file} ({}); \
+                                 run the command without `kalascan guard --` to install anyway",
+                                skipped.len(),
+                                skipped_summary(&skipped)
+                            ));
+                        }
+                        targets.extend(
+                            entries
+                                .iter()
+                                .filter(|p| p.skipped.is_none())
+                                .map(|p| p.target()),
+                        );
+                        continue;
+                    }
                     let lines: Vec<&str> = text
                         .lines()
                         .map(|l| l.split('#').next().unwrap_or("").trim())
@@ -636,6 +941,43 @@ fn install_targets(command: &[String]) -> anyhow::Result<Option<Vec<String>>> {
             }
             Ok(Some(targets))
         }
+        "pdm" => {
+            // PDM's install commands: `pdm install` / `pdm sync` read the
+            // lockfile (`pdm.lock`, or `pylock.toml` when the project uses the
+            // PEP 751 format); `pdm add` resolves and installs the packages it
+            // names; `pdm update` re-resolves what the guard cannot name.
+            let Some((at, verb)) = pdm_verb(&args) else {
+                return Ok(None);
+            };
+            match verb {
+                "install" | "sync" => {
+                    // A lockfile named on the command line or in the
+                    // environment is not one `locked_install` audits, and
+                    // `install --plugins` installs PDM plugins outside it.
+                    if pdm_custom_lockfile(&args)
+                        || std::env::var_os("PDM_LOCKFILE").is_some()
+                        || (verb == "install" && args.contains(&"--plugins"))
+                    {
+                        return Err(anyhow::anyhow!(
+                            "kalascan guard cannot audit `{}`: a custom PDM lockfile (`-L` / \
+                             `--lockfile` or PDM_LOCKFILE) or `--plugins` installs packages \
+                             outside the pdm.lock / pylock.toml it can read; use `pdm install` \
+                             or `pdm sync` without them, or run the command without \
+                             `kalascan guard --` to install anyway",
+                            command.join(" ")
+                        ));
+                    }
+                    Ok(Some(Vec::new()))
+                }
+                "add" => Ok(Some(all(pdm_positionals(&args[at + 1..]), pypi_target)?)),
+                "update" | "self" | "plugin" => Err(refuse()),
+                "python" if args.iter().skip(at + 1).any(|a| *a == "install") => Err(refuse()),
+                // `pdm lock`, `pdm export`, `pdm run`, `pdm remove`, `pdm
+                // build`, `pdm venv create`, `pdm info` …: no package
+                // install the guard is meant to stand in front of.
+                _ => Ok(None),
+            }
+        }
         "code" | "code-insiders" | "cursor" | "windsurf" | "codium" => {
             let ids: Vec<String> = args
                 .windows(2)
@@ -645,7 +987,7 @@ fn install_targets(command: &[String]) -> anyhow::Result<Option<Vec<String>>> {
             Ok(Some(ids).filter(|ids| !ids.is_empty()))
         }
         _ => anyhow::bail!(
-            "kalascan guard knows npm, pnpm, yarn, bun, pip, uv and code / cursor / windsurf, not `{}`",
+            "kalascan guard knows npm, pnpm, yarn, bun, pip, uv, pdm and code / cursor / windsurf, not `{}`",
             prog
         ),
     }
@@ -896,6 +1238,14 @@ fn locked_install(command: &[String], dir: &std::path::Path) -> anyhow::Result<b
             ][..],
             "`bun install --lockfile-only` writes bun.lock",
         ),
+        // PDM reads pdm.lock, or pylock.toml when the project selects the
+        // PEP 751 format (`[tool.pdm.lock] format = "pylock"`).
+        "pdm" => (
+            "pypi",
+            "pyproject.toml",
+            &["pdm.lock", "pylock.toml"][..],
+            "`pdm lock` writes pdm.lock (or `pdm export -f pylock -o pylock.toml`)",
+        ),
         _ => (
             "pypi",
             "pyproject.toml",
@@ -915,6 +1265,18 @@ fn locked_install(command: &[String], dir: &std::path::Path) -> anyhow::Result<b
     }
     // A Cargo.lock beside a package.json pins nothing npm installs.
     if !locked.iter().any(|p| p.ecosystem == ecosystem) && declares_dependencies(dir, manifest) {
+        // Bun's binary lockfile is not read: say so instead of asking for a
+        // bun.lock as if there were no lockfile at all.
+        if prog == "bun" && dir.join("bun.lockb").is_file() && !dir.join("bun.lock").is_file() {
+            anyhow::bail!(
+                "kalascan guard is not running `{}`: bun.lockb is Bun's binary lockfile, which \
+                 kalascan does not read, and no bun.lock pins the dependencies. Run \
+                 `bun install --save-text-lockfile --frozen-lockfile --lockfile-only` (or \
+                 `bun pm migrate`) to write bun.lock and run the guard again, or run the command \
+                 without `kalascan guard --` to install anyway",
+                command.join(" ")
+            );
+        }
         anyhow::bail!(
             "kalascan guard is not running `{}`: {manifest} declares dependencies and no \
              lockfile this command installs from pins them, so they would install unscanned. \
@@ -958,6 +1320,20 @@ fn declares_dependencies(dir: &std::path::Path, manifest: &str) -> bool {
             doc.get("tool")
                 .and_then(|t| t.get("uv")?.get("dev-dependencies")),
         )
+        // PDM's own dev groups (`[tool.pdm.dev-dependencies]`), which
+        // `pdm install` installs by default, and optional dependencies, which
+        // `pdm install -G <extra>` and `uv sync --extra` may add.
+        || doc
+            .get("tool")
+            .and_then(|t| t.get("pdm"))
+            .and_then(|p| p.get("dev-dependencies"))
+            .and_then(|d| d.as_table())
+            .is_some_and(|d| !d.is_empty())
+        || doc
+            .get("project")
+            .and_then(|p| p.get("optional-dependencies"))
+            .and_then(|d| d.as_table())
+            .is_some_and(|d| !d.is_empty())
         || doc
             .get("dependency-groups")
             .and_then(|g| g.as_table())
@@ -1714,6 +2090,159 @@ mod guard_tests {
             targets("pip install wheel"),
             Some(vec!["pypi:wheel".to_string()])
         );
+    }
+
+    #[test]
+    fn pdm_and_pylock_installs_become_scan_targets() {
+        // `pdm install` / `pdm sync` audit the lockfile; `pdm add` scans the
+        // packages it names; `pdm update` re-resolves what the guard cannot
+        // name; the rest installs no package.
+        assert_eq!(targets("pdm install"), Some(vec![]));
+        assert_eq!(targets("pdm -p app install -G:all"), Some(vec![]));
+        assert_eq!(targets("pdm sync --clean"), Some(vec![]));
+        assert_eq!(
+            targets("pdm add -G dev requests==2.32.3 rich"),
+            Some(vec![
+                "pypi:requests==2.32.3".to_string(),
+                "pypi:rich".to_string()
+            ])
+        );
+        assert_eq!(targets("pdm lock"), None);
+        assert_eq!(targets("pdm export -f pylock -o pylock.toml"), None);
+        assert_eq!(targets("pdm run test"), None);
+        assert_eq!(targets("pdm --version"), None);
+        for cmd in [
+            "pdm update",
+            "pdm self update",
+            "pdm plugin add pdm-plugin",
+            "pdm add ./local",
+            "pdm add -e .",
+            "pdm install --plugins",
+            "pdm install -L other.lock",
+            "pdm sync --lockfile=other.lock",
+            "pdm python install 3.12",
+        ] {
+            assert!(refused(cmd), "{cmd}");
+        }
+        // `pip install -r pylock.toml` audits the packages the lockfile pins.
+        let dir = tempfile::tempdir().unwrap();
+        let pylock = dir.path().join("pylock.toml");
+        std::fs::write(
+            &pylock,
+            "lock-version = \"1.0\"\n\
+             [[packages]]\nname = \"requests\"\nversion = \"2.32.3\"\n\
+             wheels = [{name = \"requests-2.32.3-py3-none-any.whl\", url = \"https://files.pythonhosted.org/packages/x/requests-2.32.3-py3-none-any.whl\"}]\n\
+             [[packages]]\nname = \"pytest\"\nversion = \"8.3.4\"\n\
+             wheels = [{name = \"pytest-8.3.4-py3-none-any.whl\", url = \"https://files.pythonhosted.org/packages/y/pytest-8.3.4-py3-none-any.whl\"}]\n",
+        )
+        .unwrap();
+        let cmd = format!("pip install -r {}", pylock.display());
+        assert_eq!(
+            targets(&cmd),
+            Some(vec![
+                "pypi:requests==2.32.3".to_string(),
+                "pypi:pytest==8.3.4".to_string()
+            ])
+        );
+        // An entry the lockfile pins but the guard cannot scan refuses it.
+        std::fs::write(
+            &pylock,
+            "lock-version = \"1.0\"\n\
+             [[packages]]\nname = \"internal\"\nversion = \"1.0.0\"\n\
+             wheels = [{name = \"internal-1.0.0-py3-none-any.whl\", url = \"https://artifactory.example.com/internal-1.0.0-py3-none-any.whl\"}]\n",
+        )
+        .unwrap();
+        let argv: Vec<String> = cmd.split_whitespace().map(String::from).collect();
+        let refused = install_targets(&argv).unwrap_err().to_string();
+        assert!(
+            refused.contains("not from the public registry"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn pdm_guard_reads_pdm_lock_and_pylock_and_refuses_without_one() {
+        let argv =
+            |cmd: &str| -> Vec<String> { cmd.split_whitespace().map(String::from).collect() };
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+        write(
+            "pyproject.toml",
+            "[project]\nname = \"app\"\ndependencies = [\"requests\"]\n",
+        );
+        // Without a lockfile PDM resolves and installs in one step.
+        let refused = locked_install(&argv("pdm install"), dir.path())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("`pdm lock` writes pdm.lock")
+                && refused.contains("pdm export -f pylock -o pylock.toml"),
+            "{refused}"
+        );
+        write(
+            "pdm.lock",
+            "[[package]]\nname = \"requests\"\nversion = \"2.32.3\"\n",
+        );
+        assert!(locked_install(&argv("pdm install"), dir.path()).unwrap());
+        assert!(locked_install(&argv("pdm sync"), dir.path()).unwrap());
+        // A pylock.toml pins it too: the PEP 751 format PDM writes when
+        // `[tool.pdm.lock] format = "pylock"` is set.
+        std::fs::remove_file(dir.path().join("pdm.lock")).unwrap();
+        write(
+            "pylock.toml",
+            "lock-version = \"1.0\"\n[[packages]]\nname = \"flask\"\nversion = \"3.1.0\"\n\
+             wheels = [{name = \"flask-3.1.0-py3-none-any.whl\", url = \"https://files.pythonhosted.org/packages/f/flask-3.1.0-py3-none-any.whl\"}]\n",
+        );
+        assert!(locked_install(&argv("pdm sync"), dir.path()).unwrap());
+        // An off-PyPI entry in it refuses the install.
+        write(
+            "pylock.toml",
+            "lock-version = \"1.0\"\n[[packages]]\nname = \"internal\"\nversion = \"1.0.0\"\n\
+             wheels = [{name = \"internal-1.0.0-py3-none-any.whl\", url = \"https://artifactory.example.com/internal-1.0.0-py3-none-any.whl\"}]\n",
+        );
+        assert!(locked_install(&argv("pdm install"), dir.path()).is_err());
+        // Optional dependencies and PDM's own dev groups need a lockfile too.
+        std::fs::remove_file(dir.path().join("pylock.toml")).unwrap();
+        write(
+            "pyproject.toml",
+            "[project]\nname = \"app\"\n[project.optional-dependencies]\ndocs = [\"sphinx\"]\n",
+        );
+        assert!(locked_install(&argv("pdm install"), dir.path()).is_err());
+        write(
+            "pyproject.toml",
+            "[tool.pdm.dev-dependencies]\ntest = [\"pytest\"]\n",
+        );
+        assert!(locked_install(&argv("pdm install"), dir.path()).is_err());
+    }
+
+    #[test]
+    fn bun_lockb_is_refused_with_a_conversion_hint() {
+        let argv =
+            |cmd: &str| -> Vec<String> { cmd.split_whitespace().map(String::from).collect() };
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"dependencies": {"left-pad": "^1.3.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("bun.lockb"), b"#!/usr/bin/env bun\n").unwrap();
+        // Bun's binary lockfile is not read: the guard says how to convert it
+        // instead of treating the project as having no lockfile.
+        let refused = locked_install(&argv("bun install"), dir.path())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("bun.lockb") && refused.contains("--save-text-lockfile"),
+            "{refused}"
+        );
+        // With bun.lock beside it, Bun reads the text lockfile and the guard
+        // audits that one.
+        std::fs::write(
+            dir.path().join("bun.lock"),
+            r#"{"packages": {"left-pad": ["left-pad@1.3.0", "", {}, "sha512-x"]}}"#,
+        )
+        .unwrap();
+        assert!(locked_install(&argv("bun install"), dir.path()).unwrap());
     }
 
     #[test]

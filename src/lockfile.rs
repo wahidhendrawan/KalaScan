@@ -5,7 +5,8 @@
 //! v1-v3 and `npm-shrinkwrap.json`, the same format), Yarn (`yarn.lock`,
 //! classic and Berry), pnpm (`pnpm-lock.yaml`), Bun (`bun.lock`),
 //! Poetry (`poetry.lock`), Pipenv (`Pipfile.lock`), uv (`uv.lock`), PDM
-//! (`pdm.lock`), pinned `requirements.txt` lines and Cargo (`Cargo.lock`).
+//! (`pdm.lock`, `pylock.toml`), pinned `requirements.txt` lines and Cargo
+//! (`Cargo.lock`).
 //!
 //! Only the public registries are scanned. An entry that comes from somewhere
 //! else is kept with the reason in `Locked::skipped`, so a caller can refuse
@@ -49,7 +50,7 @@ impl Locked {
 }
 
 /// The lockfiles `read` looks for.
-pub const LOCKFILES: [&str; 11] = [
+pub const LOCKFILES: [&str; 12] = [
     "package-lock.json",
     "npm-shrinkwrap.json",
     "yarn.lock",
@@ -59,6 +60,7 @@ pub const LOCKFILES: [&str; 11] = [
     "Pipfile.lock",
     "uv.lock",
     "pdm.lock",
+    "pylock.toml",
     "requirements.txt",
     "Cargo.lock",
 ];
@@ -83,6 +85,7 @@ pub fn parse(file_name: &str, text: &str) -> Vec<Locked> {
         "Pipfile.lock" => pipfile_lock(text),
         "uv.lock" => registry_toml_lock(text, "pypi", "uv.lock"),
         "pdm.lock" => pdm_lock(text),
+        "pylock.toml" => pylock_lock(text),
         "requirements.txt" => requirements(text),
         "Cargo.lock" => registry_toml_lock(text, "crates", "Cargo.lock"),
         _ => Vec::new(),
@@ -581,6 +584,83 @@ fn pdm_lock(text: &str) -> Vec<Locked> {
         .collect()
 }
 
+/// `pylock.toml`: the PEP 751 lockfile (PDM `lock.format = "pylock"`,
+/// `pdm export -f pylock`, pip and uv exports). `[[packages]]` holds a
+/// `name`, its `version` and the files it may install from:
+/// `[[packages.wheels]]`, `[packages.sdist]` or `[packages.archive]`. A file
+/// off PyPI, a recorded `index` other than PyPI, a `path`, or a `vcs` /
+/// `directory` source is not the PyPI package of that name, so it is listed
+/// as not scanned. So is a package with no artifact at all.
+///
+/// shortcut: PEP 751 markers (`marker`, `dependency-groups`, `environments`)
+/// are not evaluated, so every package in the file counts as installed (as
+/// for `uv.lock`) and none is marked dev-only by this format.
+fn pylock_lock(text: &str) -> Vec<Locked> {
+    const PYPI_FILES: [&str; 2] = ["https://files.pythonhosted.org/", "https://pypi.org/"];
+    const PYPI_INDEX: [&str; 2] = ["https://pypi.org/simple", "https://pypi.org/simple/"];
+    let Ok(doc) = toml::from_str::<toml::Value>(text) else {
+        return Vec::new();
+    };
+    // `lock-version` is required; PEP 751 refuses a major version it does not
+    // know, and so do we: nothing is scanned from a file we cannot read.
+    if !doc
+        .get("lock-version")
+        .and_then(|v| v.as_str())
+        .is_some_and(|v| v.starts_with("1."))
+    {
+        return Vec::new();
+    }
+    let from_pypi = |url: &str| PYPI_FILES.iter().any(|base| url.starts_with(base));
+    let file_off_pypi = |file: &toml::Value| match file.get("url").and_then(|u| u.as_str()) {
+        Some(url) => !from_pypi(url),
+        // `path`: a file beside the lockfile, not a registry artifact.
+        None => true,
+    };
+    doc.get("packages")
+        .and_then(|p| p.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            let name = p.get("name")?.as_str()?.to_string();
+            let version = p
+                .get("version")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let direct = ["vcs", "directory"].iter().any(|k| p.get(*k).is_some());
+            let has_artifact = ["sdist", "archive"].iter().any(|k| p.get(*k).is_some())
+                || p.get("wheels")
+                    .and_then(|w| w.as_array())
+                    .is_some_and(|wheels| !wheels.is_empty());
+            let off_pypi = p
+                .get("index")
+                .and_then(|i| i.as_str())
+                .is_some_and(|i| !PYPI_INDEX.contains(&i))
+                || ["sdist", "archive"]
+                    .iter()
+                    .filter_map(|k| p.get(*k))
+                    .any(file_off_pypi)
+                || p.get("wheels")
+                    .and_then(|w| w.as_array())
+                    .is_some_and(|wheels| wheels.iter().any(file_off_pypi));
+            let skipped = if direct || off_pypi || !has_artifact {
+                Some(NOT_PUBLIC)
+            } else if version.is_none() {
+                Some(NOT_PINNED)
+            } else {
+                None
+            };
+            Some(Locked {
+                ecosystem: "pypi",
+                name,
+                version: version.unwrap_or_default(),
+                dev: false,
+                source: "pylock.toml",
+                skipped,
+            })
+        })
+        .collect()
+}
+
 /// uv.lock and Cargo.lock: `[[package]]` tables whose `source` names a
 /// registry (`{ registry = "https://pypi.org/simple" }`,
 /// `"registry+https://github.com/rust-lang/crates.io-index"`). Workspace
@@ -1046,6 +1126,89 @@ files = [
     }
 
     #[test]
+    fn pylock_registry_files_indexes_and_local_sources() {
+        // The PEP 751 shape: `[[packages]]` with a wheel array, an sdist, an
+        // index and package markers. A lockfile version we do not know is
+        // not read.
+        let text = r#"lock-version = "1.0"
+environments = ["sys_platform == 'linux'"]
+requires-python = ">=3.10"
+created-by = "pdm"
+
+[[packages]]
+name = "requests"
+version = "2.32.3"
+wheels = [
+    {name = "requests-2.32.3-py3-none-any.whl", url = "https://files.pythonhosted.org/packages/x/requests-2.32.3-py3-none-any.whl", hashes = {sha256 = "a"}},
+]
+
+[[packages]]
+name = "pytest"
+version = "8.3.4"
+marker = "python_version >= '3.10'"
+index = "https://pypi.org/simple"
+sdist = {name = "pytest-8.3.4.tar.gz", url = "https://files.pythonhosted.org/packages/y/pytest-8.3.4.tar.gz", hashes = {sha256 = "b"}}
+
+[[packages]]
+name = "internal"
+version = "2.0.0"
+index = "https://artifactory.example.com/pypi/simple"
+wheels = [{name = "internal-2.0.0-py3-none-any.whl", url = "https://pypi.org/packages/internal-2.0.0-py3-none-any.whl"}]
+
+[[packages]]
+name = "mirror"
+version = "1.0.0"
+wheels = [{name = "mirror-1.0.0-py3-none-any.whl", url = "https://registry.example.com/mirror-1.0.0-py3-none-any.whl"}]
+
+[[packages]]
+name = "local-file"
+version = "1.0.0"
+wheels = [{name = "local_file-1.0.0-py3-none-any.whl", path = "wheels/local_file-1.0.0-py3-none-any.whl"}]
+
+[[packages]]
+name = "fromgit"
+vcs = {type = "git", url = "https://github.com/x/y.git", commit-id = "abc"}
+
+[[packages]]
+name = "mine"
+version = "0.1.0"
+directory = {path = "./packages/mine"}
+
+[[packages]]
+name = "no-artifact"
+version = "1.0.0"
+
+[[packages]]
+name = "no-version"
+wheels = [{name = "no_version-1.0.0-py3-none-any.whl", url = "https://files.pythonhosted.org/packages/z/no_version-1.0.0-py3-none-any.whl"}]
+"#;
+        let got = pylock_lock(text);
+        assert_eq!(
+            targets(&got),
+            vec!["pypi:requests==2.32.3", "pypi:pytest==8.3.4"]
+        );
+        assert_eq!(
+            skipped(&got),
+            vec![
+                ("internal", NOT_PUBLIC),
+                ("mirror", NOT_PUBLIC),
+                ("local-file", NOT_PUBLIC),
+                ("fromgit", NOT_PUBLIC),
+                ("mine", NOT_PUBLIC),
+                ("no-artifact", NOT_PUBLIC),
+                ("no-version", NOT_PINNED),
+            ]
+        );
+        assert!(pylock_lock("not toml").is_empty());
+        // A major version we do not know, and a file without one, are unread.
+        assert!(pylock_lock(
+            "lock-version = \"2.0\"\n[[packages]]\nname = \"x\"\nversion = \"1.0.0\"\n"
+        )
+        .is_empty());
+        assert!(pylock_lock("[[packages]]\nname = \"x\"\nversion = \"1.0.0\"\n").is_empty());
+    }
+
+    #[test]
     fn read_files_reads_only_the_named_lockfiles() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -1058,15 +1221,26 @@ files = [
             "[[package]]\nname = \"requests\"\nversion = \"2.32.3\"\n",
         )
         .unwrap();
+        std::fs::write(
+            dir.path().join("pylock.toml"),
+            "lock-version = \"1.0\"\n[[packages]]\nname = \"flask\"\nversion = \"3.1.0\"\n\
+             wheels = [{name = \"flask-3.1.0-py3-none-any.whl\", url = \"https://files.pythonhosted.org/packages/f/flask-3.1.0-py3-none-any.whl\"}]\n",
+        )
+        .unwrap();
         let (npm, _) = read_files(dir.path(), false, &["bun.lock"]);
         assert_eq!(targets(&npm), vec!["npm:a@1.0.0"]);
         let (npm, _) = read_files(dir.path(), false, &["package-lock.json"]);
         assert!(npm.is_empty());
         let (pypi, _) = read_files(dir.path(), false, &["pdm.lock"]);
         assert_eq!(targets(&pypi), vec!["pypi:requests==2.32.3"]);
+        let (pypi, _) = read_files(dir.path(), false, &["pylock.toml"]);
+        assert_eq!(targets(&pypi), vec!["pypi:flask==3.1.0"]);
         // `read` still finds both.
         let (all, _) = read(dir.path(), false);
-        assert_eq!(targets(&all), vec!["npm:a@1.0.0", "pypi:requests==2.32.3"]);
+        assert_eq!(
+            targets(&all),
+            vec!["npm:a@1.0.0", "pypi:requests==2.32.3", "pypi:flask==3.1.0"]
+        );
     }
 
     #[test]
