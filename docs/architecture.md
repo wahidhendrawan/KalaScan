@@ -8,12 +8,12 @@ KalaScan is one Rust binary (`src/main.rs`, a thin entry point over the library 
 |---|---|---|
 | Entry points | `lib.rs` | Scan orchestrator (`execute_scan_in`), CLI dispatch; `main.rs` only calls `kalascan::run()` |
 | | `server.rs` | Axum routes, auth and security-header middleware, scan queue, upload endpoint |
-| | `commands.rs` | The CLI subcommands (`scan`, `user`, `sbom`, `import`, `deps`, `guard`, `installed`, `diff`, `rules`) and the text formatter |
+| | `commands.rs` | The CLI subcommands (`scan`, `user`, `sbom`, `import`, `deps`, `guard`, `installed`, `agent`, `diff`, `rules`) and the text formatter |
 | | `watch.rs` | `kalascan watch`: scans what npm or PyPI publishes as it is published (npm's changes feed, PyPI's recent-updates feed) |
-| | `cli.rs` | clap definitions: `serve`, `scan`, `user`, `rules`, `sbom`, `installed`, `guard`, `deps`, `watch`, `diff`, `import` |
+| | `cli.rs` | clap definitions: `serve`, `scan`, `user`, `rules`, `sbom`, `installed`, `agent`, `guard`, `deps`, `watch`, `diff`, `import` |
 | Target acquisition | `vsix.rs` | Downloads and safely extracts VSIX / Open VSX / JetBrains / CRX / npm / PyPI packages (zip-slip, symlink and size guards; a registry target is never read from a local file); Git URLs are cloned with `git` |
 | | `registry.rs` | npm / PyPI registry metadata: manifest confusion, install-script and provenance regressions, lapsed maintainer e-mail domains, AI-vendor repository impersonation |
-| | `lockfile.rs` | `package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock`, `pnpm-lock.yaml`, `bun.lock`, `poetry.lock`, `Pipfile.lock`, `uv.lock`, `pdm.lock`, `requirements.txt`, `Cargo.lock` parsing for `kalascan deps`, with the entries it cannot scan and why; `read_files` reads only the lockfiles one install command uses |
+| | `lockfile.rs` | `package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock`, `pnpm-lock.yaml`, `bun.lock`, `poetry.lock`, `Pipfile.lock`, `uv.lock`, `pdm.lock`, `pylock.toml` (PEP 751), `requirements.txt`, `Cargo.lock` parsing for `kalascan deps`, with the entries it cannot scan and why; `read_files` reads only the lockfiles one install command uses |
 | Static analysis | `scanner.rs` | Rule loader (`rules/builtin.toml`, `--rules`, `rules/secrets.toml`), file walker and extension filter, regex pass, per-file `catch_unwind`, 4 MiB read cap (padding collapsed, then head and tail of a larger file) |
 | | `yara_engine.rs` | yara-x compiler and scanner; three built-in rules, compiled with the bundled ones once per process; GuardDog `path_include` / `ecosystem` meta; `--yara-dir` |
 | | `entropy.rs` | Shannon high-entropy blobs, zero-width characters, Trojan Source bidi controls, Cyrillic homoglyphs |
@@ -22,6 +22,7 @@ KalaScan is one Rust binary (`src/main.rs`, a thin entry point over the library 
 | | `zipslip.rs` | Variable-level taint tracking from archive entry names to filesystem writes |
 | | `workflow.rs` | GitHub Actions checks: pwn request, script injection, unpinned actions |
 | | `agent.rs` | AI agent files and MCP server code: hidden text, steering phrases, tool poisoning, hooks that run downloaded code |
+| | `agent_audit.rs` | `kalascan agent`: the agent surface beyond the instruction findings — MCP servers (unpinned launchers, insecure remotes, literal secrets, trusted/auto-approved tools), tool descriptors (prompt injection, hidden text, shadowing, sensitive reads, risk-hint mismatches, `Chain: MCP Tool Poisoning`), and permission grants (wildcards, shell/filesystem grants, approval bypasses, `acceptEdits`) from settings, Codex config and frontmatter. Reuses the `agent.rs` checks for instructions and tool text; findings stay on the agent surface and are scored with the same `score::calculate` model |
 | | `dataflow.rs` | Variable-level data flow in Python and JS: the whole environment, an SSH key, a `.env` file or a browser store reaching a network call; a download reaching exec. Calls inside a file are followed through per-function summaries, and into a file it imports by a relative path, one import deep |
 | | `git_history.rs` | Runs the static pass over earlier revisions of every file (`--git-history`) |
 | Context and intel | `cve.rs` | Manifest / lockfile package extraction (`read_manifest`: regular files inside the tree, 8 MiB at most), OSV batch client (`--cve`), offline typo-squat and dependency-confusion checks |
@@ -61,6 +62,8 @@ Rules are data: `rules/builtin.toml` (116 regex rules), `rules/secrets.toml` (20
 8. **Deep passes**: binary triage (`--deep-triage`), deobfuscation (`--deobfuscate`), emulation (`--emulate`), Docker sandbox (`--sandbox`); then TTP aggregation over everything found so far.
 9. **AI analysis** (`--ai`): an LLM verdict that can only corroborate, never lower, the score. A failed call, or agent text cut at the prompt budget, is a warning in the result.
 10. **Risk score and export.**
+
+`kalascan agent` is a lens over that pipeline, not a second scanner: it runs the same scan (`execute_scan`) and passes the findings to `agent_audit::audit`, which walks the tree for agent files, MCP configs, tool descriptors and permission files. Findings on that surface (agent files, invoked scripts, MCP configs and agent-rule findings in server code) are kept, the audit's own findings are added, and `score::calculate` runs over that list. It adds no rule to `scan` and leaves the ruleset version and detection fingerprint as they are; the new checks are `Agent MCP: …`, `Agent Permission: …`, `Agent Tool: …` and `Chain: MCP Tool Poisoning`, scored by severity like any other finding (a chain or hidden tag text counts as two criticals, as in `scan`).
 
 ## Risk model
 

@@ -175,7 +175,7 @@ pub enum Commands {
     },
     /// Emit a CycloneDX SBOM of the packages a directory's lockfiles pin, or its manifests declare
     Sbom {
-        /// Directory to inspect (package-lock.json, yarn.lock, bun.lock, Cargo.lock, requirements.txt, pdm.lock, package.json, ...)
+        /// Directory to inspect (package-lock.json, yarn.lock, bun.lock, Cargo.lock, requirements.txt, pdm.lock, pylock.toml, package.json, ...)
         path: PathBuf,
 
         /// Write the SBOM here instead of stdout
@@ -200,7 +200,21 @@ pub enum Commands {
         #[arg(long, default_value_t = 4)]
         jobs: usize,
     },
-    /// Scan what an install command would fetch and run it only if nothing reaches the threshold: `kalascan guard -- npm install left-pad`. Knows npm, pnpm, yarn, bun, pip, uv and code / cursor / windsurf --install-extension
+    /// Audit the AI-agent supply chain of a directory: MCP servers and tool descriptors, skill and instruction files, and permission grants, with prompt-injection and supply-chain risk
+    Agent {
+        /// Directory to audit (default: current directory)
+        #[arg(default_value = ".")]
+        path: PathBuf,
+
+        /// Output format
+        #[arg(short, long, default_value = "text", value_parser = ["text", "json"])]
+        format: String,
+
+        /// Exit 1 if the agent-surface risk score is at or above this threshold
+        #[arg(long)]
+        fail_on_risk: Option<u8>,
+    },
+    /// Scan what an install command would fetch and run it only if nothing reaches the threshold: `kalascan guard -- npm install left-pad`. Knows npm, pnpm, yarn, bun, pip, uv, pdm and code / cursor / windsurf --install-extension
     Guard {
         /// Refuse to install when a package scores at or above this risk
         #[arg(long, default_value_t = 50)]
@@ -214,7 +228,7 @@ pub enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         command: Vec<String>,
     },
-    /// Scan every dependency a lockfile pins (package-lock.json, npm-shrinkwrap.json, yarn.lock, pnpm-lock.yaml, bun.lock, poetry.lock, Pipfile.lock, uv.lock, pdm.lock, requirements.txt, Cargo.lock)
+    /// Scan every dependency a lockfile pins (package-lock.json, npm-shrinkwrap.json, yarn.lock, pnpm-lock.yaml, bun.lock, poetry.lock, Pipfile.lock, uv.lock, pdm.lock, pylock.toml, requirements.txt, Cargo.lock)
     Deps {
         /// Directory holding the lockfile(s)
         #[arg(default_value = ".")]
@@ -404,10 +418,11 @@ mod tests {
     #[test]
     fn a_mistyped_format_or_provider_is_refused_by_clap() {
         let parse = |args: &[&str]| Cli::try_parse_from([&["kalascan"], args].concat());
-        let refused: [&[&str]; 6] = [
+        let refused: [&[&str]; 7] = [
             &["scan", "x", "--format", "jsn"],
             &["scan", "x", "--llm-provider", "olama"],
             &["installed", "--format", "jsn"],
+            &["agent", "--format", "jsn"],
             &["deps", "--format", "sarif"],
             &["diff", "a", "b", "--format", "yaml"],
             &["import", "f", "--format", "html"],
@@ -426,10 +441,11 @@ mod tests {
             let parsed = parse(&["scan", "x", "--format", format]);
             assert!(parsed.is_ok(), "{}", format);
         }
-        let accepted: [&[&str]; 6] = [
+        let accepted: [&[&str]; 7] = [
             &["scan", "x"],
             &["scan", "x", "--llm-provider", "9Router"],
             &["installed", "--format", "json"],
+            &["agent", "--format", "json"],
             &["deps", "--format", "text"],
             &["diff", "a", "b", "--format", "json"],
             &["import", "f", "--format", "sarif"],

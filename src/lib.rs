@@ -2,6 +2,7 @@
 //! parsers of untrusted input, public so fuzz/ can drive them.
 
 pub mod agent;
+mod agent_audit;
 mod ai_analyzer;
 mod attack;
 mod auth;
@@ -376,6 +377,13 @@ pub async fn run() -> anyhow::Result<()> {
             jobs,
         }) => {
             commands::run_installed_command(&format, min_risk, fail_on_risk, jobs).await?;
+        }
+        Some(Commands::Agent {
+            path,
+            format,
+            fail_on_risk,
+        }) => {
+            commands::run_agent_command(&path, &format, fail_on_risk).await?;
         }
         Some(Commands::Guard {
             fail_on_risk,
