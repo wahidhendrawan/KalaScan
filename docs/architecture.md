@@ -13,7 +13,7 @@ KalaScan is one Rust binary (`src/main.rs`, a thin entry point over the library 
 | | `cli.rs` | clap definitions: `serve`, `scan`, `user`, `rules`, `sbom`, `installed`, `guard`, `deps`, `watch`, `diff`, `import` |
 | Target acquisition | `vsix.rs` | Downloads and safely extracts VSIX / Open VSX / JetBrains / CRX / npm / PyPI packages (zip-slip, symlink and size guards; a registry target is never read from a local file); Git URLs are cloned with `git` |
 | | `registry.rs` | npm / PyPI registry metadata: manifest confusion, install-script and provenance regressions, lapsed maintainer e-mail domains, AI-vendor repository impersonation |
-| | `lockfile.rs` | `package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock`, `pnpm-lock.yaml`, `poetry.lock`, `Pipfile.lock`, `uv.lock`, `requirements.txt`, `Cargo.lock` parsing for `kalascan deps`, with the entries it cannot scan and why |
+| | `lockfile.rs` | `package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock`, `pnpm-lock.yaml`, `bun.lock`, `poetry.lock`, `Pipfile.lock`, `uv.lock`, `pdm.lock`, `requirements.txt`, `Cargo.lock` parsing for `kalascan deps`, with the entries it cannot scan and why; `read_files` reads only the lockfiles one install command uses |
 | Static analysis | `scanner.rs` | Rule loader (`rules/builtin.toml`, `--rules`, `rules/secrets.toml`), file walker and extension filter, regex pass, per-file `catch_unwind`, 4 MiB read cap (padding collapsed, then head and tail of a larger file) |
 | | `yara_engine.rs` | yara-x compiler and scanner; three built-in rules, compiled with the bundled ones once per process; GuardDog `path_include` / `ecosystem` meta; `--yara-dir` |
 | | `entropy.rs` | Shannon high-entropy blobs, zero-width characters, Trojan Source bidi controls, Cyrillic homoglyphs |

@@ -213,8 +213,8 @@ pub(crate) async fn run_deps_command(
     }
     if locked.is_empty() {
         anyhow::bail!(
-            "no package-lock.json, npm-shrinkwrap.json, yarn.lock, pnpm-lock.yaml, poetry.lock, \
-             Pipfile.lock, uv.lock, pinned requirements.txt or Cargo.lock in {}",
+            "no package-lock.json, npm-shrinkwrap.json, yarn.lock, pnpm-lock.yaml, bun.lock, \
+             poetry.lock, Pipfile.lock, uv.lock, pdm.lock, pinned requirements.txt or Cargo.lock in {}",
             path.display()
         );
     }
@@ -848,11 +848,14 @@ fn pypi_target(spec: &str) -> Option<String> {
 }
 
 /// For an install from the lockfile (`npm ci`, a bare `yarn`, `uv sync`):
-/// whether the lockfiles in `dir` pin packages to audit first. An entry of
-/// the package manager's own ecosystem that cannot be scanned (a mirror, a
-/// git dependency) is an error, so the guard refuses; a `requirements.txt`
-/// range does not stop `npm ci`. So is a manifest with dependencies that no
-/// lockfile pins (`bun install` with only `bun.lock`): the package manager
+/// whether the lockfiles the command installs from pin packages to audit
+/// first. Only that package manager's own lockfiles count: `npm ci` reads
+/// `package-lock.json` or `npm-shrinkwrap.json`, not a `bun.lock` beside
+/// them, and `uv sync` reads `uv.lock`, not a `pdm.lock` or `poetry.lock`.
+/// An entry of the package manager's own ecosystem that cannot be scanned (a
+/// mirror, a git dependency) is an error, so the guard refuses; a
+/// `requirements.txt` range does not stop `npm ci`. So is a manifest with
+/// dependencies that no lockfile the command reads pins: the package manager
 /// would resolve and install them unscanned. `Ok(false)` is a directory
 /// with nothing to install.
 fn locked_install(command: &[String], dir: &std::path::Path) -> anyhow::Result<bool> {
@@ -860,15 +863,47 @@ fn locked_install(command: &[String], dir: &std::path::Path) -> anyhow::Result<b
         .file_stem()
         .map(|n| n.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    let (ecosystem, manifest, lock) = match prog.as_str() {
-        "npm" | "pnpm" | "yarn" | "bun" => (
+    let npm = "package.json";
+    let (ecosystem, manifest, lockfiles, lock) = match prog.as_str() {
+        "npm" => (
             "npm",
-            "package.json",
+            npm,
+            &["package-lock.json", "npm-shrinkwrap.json"][..],
             "`npm install --package-lock-only --ignore-scripts` writes package-lock.json",
         ),
-        _ => ("pypi", "pyproject.toml", "`uv lock` writes uv.lock"),
+        "pnpm" => (
+            "npm",
+            npm,
+            &["pnpm-lock.yaml"][..],
+            "`pnpm install --lockfile-only` writes pnpm-lock.yaml",
+        ),
+        "yarn" => (
+            "npm",
+            npm,
+            &["yarn.lock"][..],
+            "`yarn install --mode update-lockfile` writes yarn.lock",
+        ),
+        // Bun migrates a yarn, pnpm or npm lockfile when there is no bun.lock.
+        "bun" => (
+            "npm",
+            npm,
+            &[
+                "bun.lock",
+                "yarn.lock",
+                "pnpm-lock.yaml",
+                "package-lock.json",
+                "npm-shrinkwrap.json",
+            ][..],
+            "`bun install --lockfile-only` writes bun.lock",
+        ),
+        _ => (
+            "pypi",
+            "pyproject.toml",
+            &["uv.lock"][..],
+            "`uv lock` writes uv.lock",
+        ),
     };
-    let (locked, mut skipped) = lockfile::read(dir, true);
+    let (locked, mut skipped) = lockfile::read_files(dir, true, lockfiles);
     skipped.retain(|p| p.ecosystem == ecosystem);
     if !skipped.is_empty() {
         anyhow::bail!(
@@ -882,9 +917,9 @@ fn locked_install(command: &[String], dir: &std::path::Path) -> anyhow::Result<b
     if !locked.iter().any(|p| p.ecosystem == ecosystem) && declares_dependencies(dir, manifest) {
         anyhow::bail!(
             "kalascan guard is not running `{}`: {manifest} declares dependencies and no \
-             lockfile here that kalascan reads pins them (bun.lock and pdm.lock are not read), \
-             so they would install unscanned. Create one first ({lock}) and run the guard \
-             again, or run the command without `kalascan guard --` to install anyway",
+             lockfile this command installs from pins them, so they would install unscanned. \
+             Create one first ({lock}) and run the guard again, or run the command without \
+             `kalascan guard --` to install anyway",
             command.join(" ")
         );
     }
@@ -1694,7 +1729,8 @@ mod guard_tests {
         // A range in requirements.txt is not what npm installs.
         std::fs::write(dir.path().join("requirements.txt"), "flask>=2\n").unwrap();
         assert!(locked_install(&argv("npm ci"), dir.path()).unwrap());
-        assert!(locked_install(&argv("uv sync"), dir.path()).is_err());
+        // `uv sync` reads uv.lock only: here there is nothing for it to audit.
+        assert!(!locked_install(&argv("uv sync"), dir.path()).unwrap());
         // `npm install express` here adds a package from npmjs and one from a mirror.
         let express = r#""node_modules/express": {"version": "5.1.0"}"#;
         assert_eq!(
@@ -1740,24 +1776,48 @@ mod guard_tests {
                 && refused.contains("without `kalascan guard --`"),
             "{refused}"
         );
-        // A lockfile that is not read, and one of another ecosystem, pin nothing here.
+        // A lockfile that is empty, and one of another ecosystem, pin nothing here.
         write("bun.lock", r#"{"lockfileVersion": 1}"#);
         write(
             "Cargo.lock",
             "[[package]]\nname = \"serde\"\nversion = \"1.0.203\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
         );
         assert!(locked_install(&argv("bun install"), dir.path()).is_err());
+        // A bun.lock with a package pins what `bun install` runs, and only
+        // that command: npm ci does not read bun.lock.
+        write(
+            "bun.lock",
+            r#"{"packages": {"left-pad": ["left-pad@1.3.0", "", {}, "sha512-x"]}}"#,
+        );
+        assert!(locked_install(&argv("bun install"), dir.path()).unwrap());
+        assert!(locked_install(&argv("npm ci"), dir.path()).is_err());
         write(
             "npm-shrinkwrap.json",
             r#"{"packages": {"node_modules/left-pad": {"version": "1.3.0"}}}"#,
         );
         assert!(locked_install(&argv("npm ci"), dir.path()).unwrap());
-        // Without uv.lock, `uv sync` resolves and installs in one step.
+        // Without uv.lock, `uv sync` resolves and installs in one step; a
+        // pdm.lock here is not what uv reads.
         write(
             "pyproject.toml",
             "[project]\nname = \"app\"\ndependencies = [\"requests\"]\n",
         );
+        write(
+            "pdm.lock",
+            "[[package]]\nname = \"requests\"\nversion = \"2.32.3\"\n",
+        );
         assert!(locked_install(&argv("uv sync"), dir.path()).is_err());
+        write(
+            "uv.lock",
+            "[[package]]\nname = \"requests\"\nversion = \"2.32.3\"\nsource = { registry = \"https://pypi.org/simple\" }\n",
+        );
+        assert!(locked_install(&argv("uv sync"), dir.path()).unwrap());
+        // A lockfile of another package manager is not read for the hint.
+        let refused = locked_install(&argv("pnpm install"), dir.path()).unwrap_err();
+        assert!(
+            refused.to_string().contains("pnpm install --lockfile-only"),
+            "{refused}"
+        );
     }
 
     #[test]

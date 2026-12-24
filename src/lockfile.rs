@@ -3,9 +3,9 @@
 //! A manifest says `^4.17.0`; what CI installs is the version the lockfile
 //! pins, and that is the code worth scanning. npm (`package-lock.json`
 //! v1-v3 and `npm-shrinkwrap.json`, the same format), Yarn (`yarn.lock`,
-//! classic and Berry), pnpm (`pnpm-lock.yaml`),
-//! Poetry (`poetry.lock`), Pipenv (`Pipfile.lock`), uv (`uv.lock`), pinned
-//! `requirements.txt` lines and Cargo (`Cargo.lock`).
+//! classic and Berry), pnpm (`pnpm-lock.yaml`), Bun (`bun.lock`),
+//! Poetry (`poetry.lock`), Pipenv (`Pipfile.lock`), uv (`uv.lock`), PDM
+//! (`pdm.lock`), pinned `requirements.txt` lines and Cargo (`Cargo.lock`).
 //!
 //! Only the public registries are scanned. An entry that comes from somewhere
 //! else is kept with the reason in `Locked::skipped`, so a caller can refuse
@@ -49,14 +49,16 @@ impl Locked {
 }
 
 /// The lockfiles `read` looks for.
-pub const LOCKFILES: [&str; 9] = [
+pub const LOCKFILES: [&str; 11] = [
     "package-lock.json",
     "npm-shrinkwrap.json",
     "yarn.lock",
     "pnpm-lock.yaml",
+    "bun.lock",
     "poetry.lock",
     "Pipfile.lock",
     "uv.lock",
+    "pdm.lock",
     "requirements.txt",
     "Cargo.lock",
 ];
@@ -76,9 +78,11 @@ pub fn parse(file_name: &str, text: &str) -> Vec<Locked> {
             .collect(),
         "yarn.lock" => yarn_lock(text),
         "pnpm-lock.yaml" => pnpm_lock(text),
+        "bun.lock" => bun_lock(text),
         "poetry.lock" => poetry_lock(text),
         "Pipfile.lock" => pipfile_lock(text),
         "uv.lock" => registry_toml_lock(text, "pypi", "uv.lock"),
+        "pdm.lock" => pdm_lock(text),
         "requirements.txt" => requirements(text),
         "Cargo.lock" => registry_toml_lock(text, "crates", "Cargo.lock"),
         _ => Vec::new(),
@@ -95,6 +99,19 @@ pub fn read(root: &Path, include_dev: bool) -> (Vec<Locked>, Vec<Locked>) {
     })
 }
 
+/// `read` over the given lockfile names only: what one install command reads
+/// (`npm ci` reads `package-lock.json` or `npm-shrinkwrap.json`, not a
+/// `bun.lock` beside them).
+pub fn read_files(
+    root: &Path,
+    include_dev: bool,
+    lockfiles: &[&str],
+) -> (Vec<Locked>, Vec<Locked>) {
+    read_selected(include_dev, lockfiles, |name| {
+        std::fs::read_to_string(root.join(name)).ok()
+    })
+}
+
 /// `read`, with `text_of` giving a lockfile's text by its name: a scan reads
 /// the lockfiles of someone else's tree the way it reads the manifests
 /// (`cve::read_manifest`).
@@ -102,7 +119,15 @@ pub fn read_with(
     include_dev: bool,
     text_of: impl Fn(&str) -> Option<String>,
 ) -> (Vec<Locked>, Vec<Locked>) {
-    let found: Vec<Locked> = LOCKFILES
+    read_selected(include_dev, &LOCKFILES, text_of)
+}
+
+fn read_selected(
+    include_dev: bool,
+    lockfiles: &[&str],
+    text_of: impl Fn(&str) -> Option<String>,
+) -> (Vec<Locked>, Vec<Locked>) {
+    let found: Vec<Locked> = lockfiles
         .iter()
         .filter_map(|name| Some(parse(name, &text_of(name)?)))
         .flatten()
@@ -344,6 +369,139 @@ fn pnpm_lock(text: &str) -> Vec<Locked> {
     out
 }
 
+/// Remove `//` and `/* */` comments and trailing commas outside strings: the
+/// JSONC that `bun.lock` is written in. Every delimiter is ASCII, so removed
+/// bytes never split a character.
+fn strip_jsonc(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let (mut i, mut in_string, mut escaped) = (0, false, false);
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == b'\\' {
+                escaped = true;
+            } else if ch == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            b'"' => {
+                in_string = true;
+                out.push(ch);
+                i += 1;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i < bytes.len() && !(bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/')) {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            _ => {
+                out.push(ch);
+                i += 1;
+            }
+        }
+    }
+    let without_comments = String::from_utf8(out)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+    let bytes = without_comments.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let (mut i, mut in_string, mut escaped) = (0, false, false);
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == b'\\' {
+                escaped = true;
+            } else if ch == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == b'"' {
+            in_string = true;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == b',' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if matches!(bytes.get(j), Some(b'}' | b']')) {
+                i += 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// `bun.lock`, Bun's text lockfile: JSONC whose `packages` map holds
+/// `["name@version", registry, info, integrity]` per entry (the key can be a
+/// nested install path, so the name comes from the resolution). The registry
+/// slot is empty for the default npm registry and the tarball URL otherwise.
+/// Git, GitHub, tarball, `file:`, `link:` and `workspace:` resolutions carry
+/// a protocol where the version goes: the project's own files are not listed
+/// and everything else is kept as not scanned. Bun does not mark dev-only
+/// packages.
+fn bun_lock(text: &str) -> Vec<Locked> {
+    let Ok(doc) = serde_json::from_str::<Value>(&strip_jsonc(text)) else {
+        return Vec::new();
+    };
+    doc["packages"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(_, entry)| {
+            let fields = entry.as_array()?;
+            let resolution = fields.first()?.as_str()?;
+            let (name, version) = split_at_version(resolution)?;
+            if ["workspace:", "file:", "link:", "root:"]
+                .iter()
+                .any(|own| version.starts_with(own))
+            {
+                return None;
+            }
+            let registry = fields.get(1).and_then(Value::as_str).unwrap_or_default();
+            let elsewhere = !registry.is_empty()
+                && !registry.starts_with("https://registry.npmjs.org/")
+                && !registry.starts_with("http://registry.npmjs.org/");
+            let pinned = version.starts_with(|c: char| c.is_ascii_digit())
+                && version
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || ".-+".contains(c));
+            Some(Locked {
+                ecosystem: "npm",
+                name: name.to_string(),
+                version: version.to_string(),
+                dev: false,
+                source: "bun.lock",
+                skipped: (!pinned || elsewhere).then_some(NOT_PUBLIC),
+            })
+        })
+        .collect()
+}
+
 fn poetry_lock(text: &str) -> Vec<Locked> {
     let Ok(doc) = toml::from_str::<toml::Value>(text) else {
         return Vec::new();
@@ -367,6 +525,57 @@ fn poetry_lock(text: &str) -> Vec<Locked> {
                 dev: p.get("category").and_then(|c| c.as_str()) == Some("dev"),
                 source: "poetry.lock",
                 skipped: source.map(|_| NOT_PUBLIC),
+            })
+        })
+        .collect()
+}
+
+/// `pdm.lock`: PDM's TOML lockfile. A registry package has a `name`, a
+/// `version` and no local or remote origin; `path`, `url`, `git`/`hg`/`svn`
+/// and editable installs are listed with the reason. With `static_urls`,
+/// `files[].url` names the index: an artifact off PyPI is not the PyPI
+/// package of that name. `groups` marks dev-only packages: one locked only
+/// in groups other than `default` is a development dependency. A private
+/// index without static URLs records nothing that tells it apart from PyPI.
+fn pdm_lock(text: &str) -> Vec<Locked> {
+    let Ok(doc) = toml::from_str::<toml::Value>(text) else {
+        return Vec::new();
+    };
+    doc.get("package")
+        .and_then(|p| p.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            let name = p.get("name")?.as_str()?.to_string();
+            let version = p.get("version")?.as_str()?.to_string();
+            let off_registry = ["path", "url", "git", "hg", "svn"]
+                .iter()
+                .any(|key| p.get(*key).is_some())
+                || p.get("editable").and_then(|v| v.as_bool()) == Some(true)
+                || p.get("files")
+                    .and_then(|f| f.as_array())
+                    .is_some_and(|files| {
+                        files.iter().any(|file| {
+                            file.get("url").and_then(|u| u.as_str()).is_some_and(|url| {
+                                !url.starts_with("https://files.pythonhosted.org/")
+                                    && !url.starts_with("https://pypi.org/")
+                            })
+                        })
+                    });
+            let dev = p
+                .get("groups")
+                .and_then(|g| g.as_array())
+                .is_some_and(|groups| {
+                    !groups.is_empty()
+                        && !groups.iter().any(|group| group.as_str() == Some("default"))
+                });
+            Some(Locked {
+                ecosystem: "pypi",
+                name,
+                version,
+                dev,
+                source: "pdm.lock",
+                skipped: off_registry.then_some(NOT_PUBLIC),
             })
         })
         .collect()
@@ -693,6 +902,171 @@ snapshots:
             targets(&pnpm_lock(v5)),
             vec!["npm:@scope/x@1.0.0", "npm:react-dom@18.2.0"]
         );
+    }
+
+    #[test]
+    fn bun_lock_text_jsonc_workspaces_and_registries() {
+        // The shape Bun writes: JSONC (comments and trailing commas), a
+        // nested key for a transitive dependency, a workspace entry, a
+        // non-default registry and a GitHub dependency.
+        let text = r#"{
+  // generated by bun
+  "lockfileVersion": 1,
+  "configVersion": 0,
+  "workspaces": {
+    "": {
+      "name": "app",
+      "dependencies": { "lodash": "^4.17.21", },
+    },
+    "packages/api": { "name": "api", "dependencies": { "zod": "^3.24.2", }, },
+  },
+  "packages": {
+    "lodash": ["lodash@4.17.21", "", {}, "sha512-abc"],
+    "zod": ["zod@3.24.2", "", { "dependencies": { "zod-mini": "1.0.0" } }, "sha512-def"],
+    "api/zod-mini": ["zod-mini@1.0.0", "", {}, "sha512-ghi"],
+    "api": ["api@workspace:packages/api"],
+    "local": ["local@file:../local", {}],
+    "linked": ["linked@link:../linked", {}],
+    "fromgit": ["fromgit@github:user/repo", {}, "abc"],
+    "tarball": ["tarball@https://example.com/p.tar.gz", {}],
+    "internal": ["internal@1.0.0", "https://artifactory.example.com/npm/internal/-/internal-1.0.0.tgz", {}, "sha512-x"],
+    "mirror": ["mirror@2.0.0", "https://registry.example.com/mirror/-/mirror-2.0.0.tgz", {}, "sha512-y"],
+    /* the root package is not a dependency */
+    "app": ["app@root:", {}],
+  },
+}
+"#;
+        let got = bun_lock(text);
+        assert_eq!(
+            targets(&got),
+            vec!["npm:lodash@4.17.21", "npm:zod@3.24.2", "npm:zod-mini@1.0.0"]
+        );
+        // The workspace, file and link entries are the project's own files;
+        // git, GitHub, tarball and off-registry entries cannot be scanned.
+        assert_eq!(
+            skipped(&got),
+            vec![
+                ("fromgit", NOT_PUBLIC),
+                ("tarball", NOT_PUBLIC),
+                ("internal", NOT_PUBLIC),
+                ("mirror", NOT_PUBLIC),
+            ]
+        );
+        // Comments inside a URL string and trailing commas are not mangled.
+        let urls = r#"{"packages": {"a": ["a@1.0.0", "https://registry.npmjs.org/a/-/a-1.0.0.tgz", {}, "sha512-//x"],}}"#;
+        assert_eq!(targets(&bun_lock(urls)), vec!["npm:a@1.0.0"]);
+        assert!(bun_lock("not json").is_empty());
+    }
+
+    #[test]
+    fn pdm_lock_registry_groups_and_local_entries() {
+        let text = r#"# This file is @generated by PDM.
+
+[metadata]
+groups = ["default", "dev"]
+strategy = ["inherit_metadata", "static_urls"]
+lock_version = "4.5.1"
+
+[[package]]
+name = "requests"
+version = "2.32.3"
+groups = ["default"]
+files = [
+    {url = "https://files.pythonhosted.org/packages/x/requests-2.32.3-py3-none-any.whl", hash = "sha256:a"},
+]
+
+[[package]]
+name = "pytest"
+version = "8.3.4"
+groups = ["default", "dev"]
+files = [
+    {url = "https://files.pythonhosted.org/packages/y/pytest-8.3.4-py3-none-any.whl", hash = "sha256:b"},
+]
+
+[[package]]
+name = "docs-tool"
+version = "1.0.0"
+groups = ["docs"]
+files = [
+    {file = "docs_tool-1.0.0-py3-none-any.whl", hash = "sha256:c"},
+]
+
+[[package]]
+name = "mine"
+version = "0.1.0"
+path = "./packages/mine"
+
+[[package]]
+name = "editable"
+version = "0.2.0"
+editable = true
+path = "./editable"
+
+[[package]]
+name = "fromgit"
+version = "1.0.0"
+git = "https://github.com/x/y.git"
+ref = "abc"
+
+[[package]]
+name = "internal"
+version = "2.0.0"
+groups = ["default"]
+files = [
+    {url = "https://artifactory.example.com/pypi/internal-2.0.0-py3-none-any.whl", hash = "sha256:d"},
+]
+"#;
+        let got = pdm_lock(text);
+        assert_eq!(
+            targets(&got),
+            vec![
+                "pypi:requests==2.32.3",
+                "pypi:pytest==8.3.4",
+                "pypi:docs-tool==1.0.0",
+            ]
+        );
+        let dev: Vec<&str> = got
+            .iter()
+            .filter(|p| p.dev)
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(dev, ["docs-tool"]);
+        // Local paths, editable installs, VCS entries and an artifact from
+        // another index are listed as not from the public registry.
+        assert_eq!(
+            skipped(&got),
+            vec![
+                ("mine", NOT_PUBLIC),
+                ("editable", NOT_PUBLIC),
+                ("fromgit", NOT_PUBLIC),
+                ("internal", NOT_PUBLIC),
+            ]
+        );
+        assert!(pdm_lock("not toml").is_empty());
+    }
+
+    #[test]
+    fn read_files_reads_only_the_named_lockfiles() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("bun.lock"),
+            r#"{"packages": {"a": ["a@1.0.0", "", {}, "sha512-x"]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("pdm.lock"),
+            "[[package]]\nname = \"requests\"\nversion = \"2.32.3\"\n",
+        )
+        .unwrap();
+        let (npm, _) = read_files(dir.path(), false, &["bun.lock"]);
+        assert_eq!(targets(&npm), vec!["npm:a@1.0.0"]);
+        let (npm, _) = read_files(dir.path(), false, &["package-lock.json"]);
+        assert!(npm.is_empty());
+        let (pypi, _) = read_files(dir.path(), false, &["pdm.lock"]);
+        assert_eq!(targets(&pypi), vec!["pypi:requests==2.32.3"]);
+        // `read` still finds both.
+        let (all, _) = read(dir.path(), false);
+        assert_eq!(targets(&all), vec!["npm:a@1.0.0", "pypi:requests==2.32.3"]);
     }
 
     #[test]
