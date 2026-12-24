@@ -7,6 +7,9 @@ published on GitHub; their features are listed with version markers in `README.m
 
 ## [Unreleased]
 
+### Added
+- `kalascan deps`, `kalascan diff --base-ref` and `--cve` / `kalascan sbom` read `bun.lock` (Bun's text lockfile, JSONC) and `pdm.lock`: registry packages at their locked versions, with workspace, file, link, git, tarball, URL and off-registry entries listed as not scanned. `pdm.lock` marks packages only in groups other than `default` as development dependencies. `kalascan guard` now audits the lockfile the install command actually reads (`package-lock.json` / `npm-shrinkwrap.json` for npm, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock` or the lockfile Bun migrates, `uv.lock`), so a bare `bun install` with a `bun.lock` is audited instead of refused, and a `bun.lock` or `pdm.lock` beside another package manager's project no longer passes for the lockfile that command installs from.
+
 ## [1.27.0] - 2026-11-23
 
 ### Added

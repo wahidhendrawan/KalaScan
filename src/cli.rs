@@ -175,7 +175,7 @@ pub enum Commands {
     },
     /// Emit a CycloneDX SBOM of the packages a directory's lockfiles pin, or its manifests declare
     Sbom {
-        /// Directory to inspect (package-lock.json, yarn.lock, Cargo.lock, requirements.txt, package.json, ...)
+        /// Directory to inspect (package-lock.json, yarn.lock, bun.lock, Cargo.lock, requirements.txt, pdm.lock, package.json, ...)
         path: PathBuf,
 
         /// Write the SBOM here instead of stdout
@@ -214,7 +214,7 @@ pub enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         command: Vec<String>,
     },
-    /// Scan every dependency a lockfile pins (package-lock.json, npm-shrinkwrap.json, yarn.lock, pnpm-lock.yaml, poetry.lock, Pipfile.lock, uv.lock, requirements.txt, Cargo.lock)
+    /// Scan every dependency a lockfile pins (package-lock.json, npm-shrinkwrap.json, yarn.lock, pnpm-lock.yaml, bun.lock, poetry.lock, Pipfile.lock, uv.lock, pdm.lock, requirements.txt, Cargo.lock)
     Deps {
         /// Directory holding the lockfile(s)
         #[arg(default_value = ".")]
