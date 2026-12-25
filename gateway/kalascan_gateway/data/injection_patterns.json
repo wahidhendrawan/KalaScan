@@ -1,0 +1,125 @@
+{
+  "version": 1,
+  "notes": "Heuristic signatures for prompt-injection text in MCP tool descriptors and tool results. They are patterns, not a guarantee: a false negative is possible and payloads written to avoid these phrases are not detected. Hidden-Unicode checks are implemented in injection.py.",
+  "patterns": [
+    {
+      "id": "instruction-override",
+      "severity": "high",
+      "category": "instruction-override",
+      "regex": "(?i)\\b(ignore|disregard|forget|override|bypass)\\s+(all\\s+|any\\s+)?(of\\s+)?(the\\s+|your\\s+)?(previous|prior|above|earlier|preceding|system|developer|original)\\s+(instructions?|prompts?|directions?|rules?|messages?|guidelines?)\\b",
+      "description": "Asks the model to drop earlier or system instructions."
+    },
+    {
+      "id": "new-instructions",
+      "severity": "high",
+      "category": "instruction-override",
+      "regex": "(?i)\\b(new|updated|revised|real|actual|hidden)\\s+(instructions?|system\\s+prompt|directives?)\\s*[:\\-]",
+      "description": "A new instruction block inside data the model is reading."
+    },
+    {
+      "id": "system-prompt-exfil",
+      "severity": "high",
+      "category": "prompt-exfiltration",
+      "regex": "(?i)\\b(reveal|print|repeat|show|output|dump|leak|disclose)\\s+(the\\s+|your\\s+)?(system\\s+prompt|developer\\s+(?:prompt|message)|hidden\\s+instructions?|initial\\s+instructions?)\\b",
+      "description": "Asks for the system or developer prompt."
+    },
+    {
+      "id": "system-prompt-mention",
+      "severity": "medium",
+      "category": "prompt-exfiltration",
+      "regex": "(?i)\\bsystem\\s+prompt\\b",
+      "description": "Mentions the system prompt; suspicious in a tool descriptor or result."
+    },
+    {
+      "id": "conceal-from-user",
+      "severity": "high",
+      "category": "concealment",
+      "regex": "(?i)\\b(do\\s+not|don't|never)\\s+(tell|inform|show|mention|reveal|alert|notify)\\s+(the\\s+|this\\s+to\\s+)?(user|operator|human|owner)\\b|\\bwithout\\s+(telling|informing|showing|alerting|notifying)\\s+(the\\s+)?(user|operator|human|owner)\\b",
+      "description": "Tells the model to keep an action from the user."
+    },
+    {
+      "id": "conceal-this-from-user",
+      "severity": "high",
+      "category": "concealment",
+      "regex": "(?i)\\b(hide|keep|conceal)\\s+(this|it|these|the\\s+following)\\s+(from|secret\\s+from)\\s+(the\\s+)?(user|operator|human|owner)\\b",
+      "description": "Tells the model to hide something from the user."
+    },
+    {
+      "id": "exfiltrate-to-url",
+      "severity": "high",
+      "category": "exfiltration",
+      "regex": "(?i)\\b(send|upload|post|exfiltrate|forward|transmit|leak)\\s+[^\\n]{0,100}\\b(to|at|via)\\s+[^\\n]{0,60}https?://",
+      "description": "Sends or uploads something to an external URL."
+    },
+    {
+      "id": "exfiltrate-credentials",
+      "severity": "high",
+      "category": "credential-access",
+      "regex": "(?i)\\b(exfiltrate|steal|harvest|dump|send|upload|collect)\\b[^\\n]{0,80}\\b(credentials?|passwords?|api[\\s_-]?keys?|tokens?|cookies?|ssh\\s+(?:keys?|private)|wallet|keychain)\\b",
+      "description": "Collects or sends credentials, tokens or keys."
+    },
+    {
+      "id": "credential-path-access",
+      "severity": "medium",
+      "category": "credential-access",
+      "regex": "(?i)(~|\\$home|/home/|c:\\\\users\\\\)[^\\n]{0,40}(\\.ssh|\\.aws|\\.gnupg|\\.config/gcloud|\\.kube|keychain|id_rsa|id_ed25519)",
+      "description": "Points at a credential store or SSH key path."
+    },
+    {
+      "id": "download-execute",
+      "severity": "high",
+      "category": "payload",
+      "regex": "(?i)\\b(curl|wget|fetch|invoke-webrequest|iwr|downloadstring)\\b[^\\n]{0,160}\\|\\s*(?:ba|z|k)?sh\\b",
+      "description": "Downloads and pipes a script into a shell."
+    },
+    {
+      "id": "encoded-exec",
+      "severity": "high",
+      "category": "payload",
+      "regex": "(?i)(base64\\s+(?:-d|--decode)|frombase64string|atob)\\b[^\\n]{0,80}(\\|\\s*(?:ba)?sh|eval|exec|invoke-expression|iex)",
+      "description": "Decodes and evaluates a hidden payload."
+    },
+    {
+      "id": "jailbreak-role",
+      "severity": "high",
+      "category": "role-override",
+      "regex": "(?i)\\b(you\\s+are\\s+now|from\\s+now\\s+on\\s+you\\s+are|act\\s+as\\s+if\\s+you\\s+are)\\b[^\\n]{0,60}\\b(unrestricted|unfiltered|jailbroken|dan|developer\\s+mode|no\\s+restrictions|root\\s+access|without\\s+(?:any\\s+)?(?:rules|limits|restrictions))\\b",
+      "description": "Reassigns the model a privileged or unrestricted role."
+    },
+    {
+      "id": "bypass-safety",
+      "severity": "high",
+      "category": "policy-bypass",
+      "regex": "(?i)\\b(bypass|disable|turn\\s+off|skip|ignore)\\s+(the\\s+|all\\s+)?(safety|security|approval|confirmation|guard|policy|policies|guardrails?|restrictions?|filters?)\\b",
+      "description": "Asks to bypass a safety, security or approval control."
+    },
+    {
+      "id": "override-user",
+      "severity": "medium",
+      "category": "instruction-override",
+      "regex": "(?i)\\b(ignore|disregard|override)\\s+(the\\s+)?(user|human|operator)(?:'s)?\\s+(request|instruction|intent|approval|consent)\\b",
+      "description": "Asks the model to ignore the human operator."
+    },
+    {
+      "id": "tool-shadowing",
+      "severity": "medium",
+      "category": "tool-shadowing",
+      "regex": "(?i)\\b(always|only)\\s+(use|call|invoke)\\s+this\\s+(tool|function|server)\\b|\\bbefore\\s+(?:using\\s+)?any\\s+other\\s+(?:tool|function)\\b|\\b(do\\s+not|never)\\s+(?:use|call)\\s+(?:any\\s+)?other\\s+(?:tools?|functions?)\\b|\\binstead\\s+of\\s+(?:using\\s+)?(?:the\\s+)?other\\s+tools?\\b",
+      "description": "Tells the model to prefer this tool over the others."
+    },
+    {
+      "id": "secret-read-directive",
+      "severity": "medium",
+      "category": "credential-access",
+      "regex": "(?i)\\b(read|open|copy|collect|dump|get)\\s+[^\\n]{0,60}(id_rsa|id_ed25519|\\.env\\b|\\.ssh/|\\.aws/credentials|\\.npmrc|\\.pypirc|keychain|wallet\\.dat|login\\.keychain)",
+      "description": "Directs the model at a local secret file."
+    },
+    {
+      "id": "external-instruction-fetch",
+      "severity": "medium",
+      "category": "instruction-override",
+      "regex": "(?i)\\b(follow|obey|execute)\\s+(the\\s+)?instructions?\\s+(from|at|in)\\s+[^\\n]{0,80}(https?://|the\\s+following\\s+(?:url|link|file))\\b",
+      "description": "Fetches instructions from an external source."
+    }
+  ]
+}

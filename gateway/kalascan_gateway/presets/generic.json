@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "preset": "generic",
+  "extends": "default",
+  "description": "For an MCP server without a preset: every tool call, known or not, requires an operator approval. Add tools with tier read/analyze or explicit allow rules to narrow it.",
+  "default_action": "approval"
+}
+

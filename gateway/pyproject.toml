@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kalascan-gateway"
+version = "0.1.0"
+description = "Runtime MCP stdio gateway for KalaScan: policy, out-of-band approval, audit and prompt-injection checks for AI agent tool calls."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "GPL-3.0-only" }
+authors = [{ name = "Wahid Hendrawan", email = "wahid_hendrawan@outlook.com" }]
+keywords = ["mcp", "ai-agent", "security", "gateway", "prompt-injection", "audit"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Security",
+  "Programming Language :: Python :: 3",
+  "Topic :: Security",
+]
+dependencies = []
+
+[project.scripts]
+kalascan-gateway = "kalascan_gateway.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["kalascan_gateway*"]
+
+[tool.setuptools.package-data]
+kalascan_gateway = ["data/*.json", "presets/*.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+

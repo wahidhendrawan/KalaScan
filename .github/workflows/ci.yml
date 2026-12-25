@@ -26,6 +26,25 @@ jobs:
       # detection signatures are listed in .kalascanignore.
       - run: ./target/release/kalascan scan . --fail-on-risk 30
 
+  # The runtime MCP gateway is a Python component (gateway/, see
+  # gateway/README.md). Its suite drives a fake MCP server over stdio, so it
+  # runs on Linux without a VM or an MCP client installed. A throwaway venv
+  # keeps pytest out of the runner's system Python.
+  gateway:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install gateway test dependencies
+        run: |
+          python3 -m venv gateway/.venv
+          gateway/.venv/bin/python -m pip install --disable-pip-version-check -r gateway/requirements-dev.txt
+      - name: Gateway unit and end-to-end tests
+        run: gateway/.venv/bin/python -m pytest gateway
+      - name: Install the gateway package and check the console script
+        run: |
+          gateway/.venv/bin/python -m pip install --disable-pip-version-check --no-deps -e gateway
+          gateway/.venv/bin/kalascan-gateway --version
+
   # The release builds for Windows and macOS on the tag only: a break there
   # used to show after the release was published (path separators, cfg(unix)).
   # The macOS image is pinned: on main (`bf142d6`) the `macos-latest` job
