@@ -28,11 +28,15 @@ jobs:
 
   # The release builds for Windows and macOS on the tag only: a break there
   # used to show after the release was published (path separators, cfg(unix)).
+  # The macOS image is pinned: on main (`bf142d6`) the `macos-latest` job
+  # queued for over eleven hours and three attempts ended before a runner
+  # took it; it passed once picked up. `macos-15` names the image rather than
+  # an alias that moves with GitHub's rollout.
   other-platforms:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: [windows-latest, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

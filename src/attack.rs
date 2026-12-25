@@ -811,6 +811,27 @@ const FINDING_TABLE: &[(&str, &[&str])] = &[
     ("Chain: Agent Config Runs Remote Code", &["T1105", "T1059"]),
     ("Chain: Agent Setup from Throwaway Host", &["T1204.002", "T1105"]),
     ("Chain: Agent Setup from Password-Protected Archive", &["T1204.002", "T1027.013"]),
+    // `kalascan agent` (agent_audit.rs): what an MCP server launcher, a tool
+    // descriptor or a permission grant lets an agent do. A grant is a
+    // weakness, not an adversary technique, so a few are deliberately empty
+    // (and tool-descriptor steering is an AI-agent technique, like the
+    // instruction findings above).
+    ("Agent MCP: Unpinned Server Package", &["T1195.001"]),
+    ("Agent MCP: Insecure Remote Server", &["T1071", "T1557"]),
+    ("Agent MCP: Hard-coded Secret in Config", &["T1552.001"]),
+    ("Agent Permission: Approval Prompts Bypassed", &["T1685"]),
+    ("Agent Permission: Sandbox Disabled", &["T1685"]),
+    ("Agent Permission: Unrestricted Shell Grant", &["T1059"]),
+    ("Agent Permission: Wildcard Tool Grant", &[]),
+    ("Agent Permission: Broad Filesystem Access", &["T1005"]),
+    ("Agent Permission: Auto-Approved MCP Tools", &["T1685"]),
+    ("Agent Permission: Trusted MCP Server", &["T1685"]),
+    ("Agent Permission: All Project MCP Servers Enabled", &["T1195.001"]),
+    ("Agent Permission: Auto-Accept Edits", &["T1685"]),
+    ("Agent Tool: Tool Shadowing Instruction", &[]),
+    ("Agent Tool: Sensitive Data Access", &["T1552.001", "T1005"]),
+    ("Agent Tool: Risk Hint Mismatch", &["T1036"]),
+    ("Chain: MCP Tool Poisoning", &["T1195.001"]),
     ("Zip Slip: Archive Extraction Without Path Validation", &[]),
     ("Chain: Credential Exfiltration", &["T1552", "T1041"]),
     ("Chain: Download and Execute", &["T1105", "T1059"]),

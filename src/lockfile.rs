@@ -5,8 +5,8 @@
 //! v1-v3 and `npm-shrinkwrap.json`, the same format), Yarn (`yarn.lock`,
 //! classic and Berry), pnpm (`pnpm-lock.yaml`), Bun (`bun.lock`),
 //! Poetry (`poetry.lock`), Pipenv (`Pipfile.lock`), uv (`uv.lock`), PDM
-//! (`pdm.lock`, `pylock.toml`), pinned `requirements.txt` lines and Cargo
-//! (`Cargo.lock`).
+//! (`pdm.lock`, `pylock.toml` and PEP 751's `pylock.<name>.toml`), pinned
+//! `requirements.txt` lines and Cargo (`Cargo.lock`).
 //!
 //! Only the public registries are scanned. An entry that comes from somewhere
 //! else is kept with the reason in `Locked::skipped`, so a caller can refuse
@@ -22,7 +22,7 @@ pub struct Locked {
     pub name: String,
     pub version: String,
     pub dev: bool,
-    pub source: &'static str,
+    pub source: String,
     /// Why this entry is not scanned, `None` for a package that is. `lodash`
     /// resolved from an Artifactory mirror is not the npmjs package of that
     /// name: scanning that one would report on other code.
@@ -65,16 +65,67 @@ pub const LOCKFILES: [&str; 12] = [
     "Cargo.lock",
 ];
 
+/// Whether `file` names a PEP 751 lockfile: `pylock.toml`, or one per
+/// environment as `pylock.<name>.toml` (letters, digits, `.`, `-`, `_`).
+pub fn is_pylock_name(file: &str) -> bool {
+    let name = Path::new(file)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if name == "pylock.toml" {
+        return true;
+    }
+    name.strip_prefix("pylock.")
+        .and_then(|rest| rest.strip_suffix(".toml"))
+        .is_some_and(|stem| {
+            !stem.is_empty()
+                && stem
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        })
+}
+
+/// Whether a `-r` / `--requirement` file is a PEP 751 lockfile: named so, or
+/// starting with `lock-version`.
+pub fn is_pylock(file: &str, text: &str) -> bool {
+    is_pylock_name(file)
+        || text
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with('#'))
+            .is_some_and(|l| l.starts_with("lock-version"))
+}
+
+/// The lockfiles read under `root`: the fixed names, plus any PEP 751
+/// `pylock.<name>.toml` beside them (one per environment, as PEP 751 allows).
+pub fn discover(root: &Path) -> Vec<String> {
+    let mut names: Vec<String> = LOCKFILES.iter().map(|s| (*s).to_string()).collect();
+    if let Ok(entries) = std::fs::read_dir(root) {
+        let mut extra: Vec<String> = entries
+            .filter_map(Result::ok)
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| is_pylock_name(name) && !LOCKFILES.contains(&name.as_str()))
+            .collect();
+        extra.sort();
+        names.extend(extra);
+    }
+    names
+}
+
 /// The entries of one lockfile, by its file name, those with a `skipped`
 /// reason included. Unknown names and unparsable text yield nothing.
 pub fn parse(file_name: &str, text: &str) -> Vec<Locked> {
-    match file_name {
+    let base = Path::new(file_name)
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_else(|| file_name.into());
+    match base.as_ref() {
         "package-lock.json" => package_lock(text),
         // The same format, under the name npm also publishes.
         "npm-shrinkwrap.json" => package_lock(text)
             .into_iter()
             .map(|p| Locked {
-                source: "npm-shrinkwrap.json",
+                source: "npm-shrinkwrap.json".to_string(),
                 ..p
             })
             .collect(),
@@ -85,9 +136,9 @@ pub fn parse(file_name: &str, text: &str) -> Vec<Locked> {
         "Pipfile.lock" => pipfile_lock(text),
         "uv.lock" => registry_toml_lock(text, "pypi", "uv.lock"),
         "pdm.lock" => pdm_lock(text),
-        "pylock.toml" => pylock_lock(text),
         "requirements.txt" => requirements(text),
         "Cargo.lock" => registry_toml_lock(text, "crates", "Cargo.lock"),
+        name if is_pylock_name(name) => pylock_lock(text, &base),
         _ => Vec::new(),
     }
 }
@@ -97,7 +148,8 @@ pub fn parse(file_name: &str, text: &str) -> Vec<Locked> {
 /// is not a valid registry one (the lockfile is someone else's input) is
 /// skipped too.
 pub fn read(root: &Path, include_dev: bool) -> (Vec<Locked>, Vec<Locked>) {
-    read_with(include_dev, |name| {
+    let names = discover(root);
+    read_selected(include_dev, &names, |name| {
         std::fs::read_to_string(root.join(name)).ok()
     })
 }
@@ -110,6 +162,19 @@ pub fn read_files(
     include_dev: bool,
     lockfiles: &[&str],
 ) -> (Vec<Locked>, Vec<Locked>) {
+    let names: Vec<String> = lockfiles.iter().map(|name| (*name).to_string()).collect();
+    read_selected(include_dev, &names, |name| {
+        std::fs::read_to_string(root.join(name)).ok()
+    })
+}
+
+/// `read_files` over owned names: a lockfile named on a command line
+/// (`pdm install -L pylock.prod.toml`).
+pub fn read_named(
+    root: &Path,
+    include_dev: bool,
+    lockfiles: &[String],
+) -> (Vec<Locked>, Vec<Locked>) {
     read_selected(include_dev, lockfiles, |name| {
         std::fs::read_to_string(root.join(name)).ok()
     })
@@ -117,17 +182,18 @@ pub fn read_files(
 
 /// `read`, with `text_of` giving a lockfile's text by its name: a scan reads
 /// the lockfiles of someone else's tree the way it reads the manifests
-/// (`cve::read_manifest`).
+/// (`cve::read_manifest`). `names` is `discover(root)` for that tree.
 pub fn read_with(
     include_dev: bool,
+    names: &[String],
     text_of: impl Fn(&str) -> Option<String>,
 ) -> (Vec<Locked>, Vec<Locked>) {
-    read_selected(include_dev, &LOCKFILES, text_of)
+    read_selected(include_dev, names, text_of)
 }
 
 fn read_selected(
     include_dev: bool,
-    lockfiles: &[&str],
+    lockfiles: &[String],
     text_of: impl Fn(&str) -> Option<String>,
 ) -> (Vec<Locked>, Vec<Locked>) {
     let found: Vec<Locked> = lockfiles
@@ -182,7 +248,18 @@ pub fn pinned_at(
         );
     }
     let mut pinned = BTreeSet::new();
-    for name in LOCKFILES {
+    let mut names: Vec<String> = LOCKFILES.iter().map(|s| (*s).to_string()).collect();
+    // PEP 751 files carry a name of their own: what the ref holds is listed.
+    let listed = git(&["ls-tree", "--name-only", git_ref])?;
+    if listed.status.success() {
+        for name in String::from_utf8_lossy(&listed.stdout).lines() {
+            let name = name.trim();
+            if is_pylock_name(name) && !names.iter().any(|known| known == name) {
+                names.push(name.to_string());
+            }
+        }
+    }
+    for name in &names {
         let out = git(&["show", &format!("{git_ref}:./{name}")])?;
         if out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout);
@@ -214,7 +291,7 @@ fn package_lock(text: &str) -> Vec<Locked> {
             version: entry["version"].as_str()?.to_string(),
             dev: entry["dev"].as_bool().unwrap_or(false)
                 || entry["devOptional"].as_bool().unwrap_or(false),
-            source: "package-lock.json",
+            source: "package-lock.json".to_string(),
             skipped: elsewhere.then_some(NOT_PUBLIC),
         })
     };
@@ -262,7 +339,7 @@ fn yarn_lock(text: &str) -> Vec<Locked> {
                 name,
                 version,
                 dev: false,
-                source: "yarn.lock",
+                source: "yarn.lock".to_string(),
                 skipped,
             });
         }
@@ -365,7 +442,7 @@ fn pnpm_lock(text: &str) -> Vec<Locked> {
             name: name.to_string(),
             version: version.to_string(),
             dev: false,
-            source: "pnpm-lock.yaml",
+            source: "pnpm-lock.yaml".to_string(),
             skipped: None,
         });
     }
@@ -498,7 +575,7 @@ fn bun_lock(text: &str) -> Vec<Locked> {
                 name: name.to_string(),
                 version: version.to_string(),
                 dev: false,
-                source: "bun.lock",
+                source: "bun.lock".to_string(),
                 skipped: (!pinned || elsewhere).then_some(NOT_PUBLIC),
             })
         })
@@ -526,7 +603,7 @@ fn poetry_lock(text: &str) -> Vec<Locked> {
                 name: p.get("name")?.as_str()?.to_string(),
                 version: p.get("version")?.as_str()?.to_string(),
                 dev: p.get("category").and_then(|c| c.as_str()) == Some("dev"),
-                source: "poetry.lock",
+                source: "poetry.lock".to_string(),
                 skipped: source.map(|_| NOT_PUBLIC),
             })
         })
@@ -577,15 +654,16 @@ fn pdm_lock(text: &str) -> Vec<Locked> {
                 name,
                 version,
                 dev,
-                source: "pdm.lock",
+                source: "pdm.lock".to_string(),
                 skipped: off_registry.then_some(NOT_PUBLIC),
             })
         })
         .collect()
 }
 
-/// `pylock.toml`: the PEP 751 lockfile (PDM `lock.format = "pylock"`,
-/// `pdm export -f pylock`, pip and uv exports). `[[packages]]` holds a
+/// `pylock.toml` / `pylock.<name>.toml`: the PEP 751 lockfile (PDM
+/// `lock.format = "pylock"`, `pdm export -f pylock`, pip and uv exports),
+/// one per environment when the name says so. `[[packages]]` holds a
 /// `name`, its `version` and the files it may install from:
 /// `[[packages.wheels]]`, `[packages.sdist]` or `[packages.archive]`. A file
 /// off PyPI, a recorded `index` other than PyPI, a `path`, or a `vcs` /
@@ -595,7 +673,7 @@ fn pdm_lock(text: &str) -> Vec<Locked> {
 /// shortcut: PEP 751 markers (`marker`, `dependency-groups`, `environments`)
 /// are not evaluated, so every package in the file counts as installed (as
 /// for `uv.lock`) and none is marked dev-only by this format.
-fn pylock_lock(text: &str) -> Vec<Locked> {
+fn pylock_lock(text: &str, source: &str) -> Vec<Locked> {
     const PYPI_FILES: [&str; 2] = ["https://files.pythonhosted.org/", "https://pypi.org/"];
     const PYPI_INDEX: [&str; 2] = ["https://pypi.org/simple", "https://pypi.org/simple/"];
     let Ok(doc) = toml::from_str::<toml::Value>(text) else {
@@ -654,7 +732,7 @@ fn pylock_lock(text: &str) -> Vec<Locked> {
                 name,
                 version: version.unwrap_or_default(),
                 dev: false,
-                source: "pylock.toml",
+                source: source.to_string(),
                 skipped,
             })
         })
@@ -667,7 +745,7 @@ fn pylock_lock(text: &str) -> Vec<Locked> {
 /// members and path packages have no source, or a `virtual`, `editable` or
 /// `directory` one: the project's own. Git, URL and file sources are skipped.
 /// Neither file marks dev-only packages.
-fn registry_toml_lock(text: &str, ecosystem: &'static str, source: &'static str) -> Vec<Locked> {
+fn registry_toml_lock(text: &str, ecosystem: &'static str, source: &str) -> Vec<Locked> {
     let Ok(doc) = toml::from_str::<toml::Value>(text) else {
         return Vec::new();
     };
@@ -691,7 +769,7 @@ fn registry_toml_lock(text: &str, ecosystem: &'static str, source: &'static str)
                 name: p.get("name")?.as_str()?.to_string(),
                 version: p.get("version")?.as_str()?.to_string(),
                 dev: false,
-                source,
+                source: source.to_string(),
                 skipped: (!from_registry).then_some(NOT_PUBLIC),
             })
         })
@@ -721,7 +799,7 @@ fn pipfile_lock(text: &str) -> Vec<Locked> {
                         name: name.clone(),
                         version: version.unwrap_or_default().to_string(),
                         dev: *dev,
-                        source: "Pipfile.lock",
+                        source: "Pipfile.lock".to_string(),
                         skipped: version.is_none().then_some(NOT_PUBLIC),
                     })
                 })
@@ -754,7 +832,7 @@ fn requirements(text: &str) -> Vec<Locked> {
                 name: name.to_string(),
                 version: version.to_string(),
                 dev: false,
-                source: "requirements.txt",
+                source: "requirements.txt".to_string(),
                 skipped: pinned.is_none().then_some(NOT_PINNED),
             })
         })
@@ -806,8 +884,56 @@ mod tests {
             .map(|p| p.target())
             .collect();
         assert_eq!(new, ["pypi:flask==3.0.0"]);
+        // A named PEP 751 lockfile is read too, and the ref's copy of it
+        // counts as already pinned.
+        std::fs::write(
+            dir.path().join("pylock.prod.toml"),
+            "lock-version = \"1.0\"\n[[packages]]\nname = \"starlette\"\nversion = \"0.41.3\"\n\
+             wheels = [{name = \"starlette-0.41.3-py3-none-any.whl\", url = \"https://files.pythonhosted.org/packages/s/starlette-0.41.3-py3-none-any.whl\"}]\n",
+        )
+        .unwrap();
+        assert!(!pinned_at(dir.path(), "HEAD")
+            .unwrap()
+            .iter()
+            .any(|(_, name, _)| name == "starlette"));
+        git(&["add", "."]);
+        git(&["commit", "-qm", "pylock"]);
+        assert!(pinned_at(dir.path(), "HEAD")
+            .unwrap()
+            .iter()
+            .any(|(_, name, _)| name == "starlette"));
         assert!(pinned_at(dir.path(), "no-such-ref").is_err());
         assert!(pinned_at(dir.path(), "--output=x").is_err());
+    }
+
+    /// PEP 751 names: `pylock.toml`, or `pylock.<name>.toml` where <name> is
+    /// a plain file stem. A `-r` file that starts with `lock-version` is one
+    /// whatever its name.
+    #[test]
+    fn pylock_names_and_content_follow_pep_751() {
+        for name in [
+            "pylock.toml",
+            "pylock.prod.toml",
+            "pylock.ci-linux_3.toml",
+            "a/b/pylock.prod.toml",
+            "PYLOCK.Prod.TOML",
+        ] {
+            assert!(is_pylock_name(name), "{name}");
+        }
+        for name in [
+            "pylock",
+            "pylock..toml",
+            "pylock.prod.toml.bak",
+            "mypylock.toml",
+            "pylock/a.toml",
+            "pylock.prod.json",
+        ] {
+            assert!(!is_pylock_name(name), "{name}");
+        }
+        let lock = "lock-version = \"1.0\"\n[[packages]]\nname = \"x\"\nversion = \"1.0.0\"\n";
+        assert!(is_pylock("pylock.toml", ""));
+        assert!(is_pylock("requirements.txt", lock));
+        assert!(!is_pylock("requirements.txt", "requests==2.32.3\n"));
     }
 
     /// The packages that are scanned.
@@ -1182,7 +1308,7 @@ version = "1.0.0"
 name = "no-version"
 wheels = [{name = "no_version-1.0.0-py3-none-any.whl", url = "https://files.pythonhosted.org/packages/z/no_version-1.0.0-py3-none-any.whl"}]
 "#;
-        let got = pylock_lock(text);
+        let got = pylock_lock(text, "pylock.toml");
         assert_eq!(
             targets(&got),
             vec!["pypi:requests==2.32.3", "pypi:pytest==8.3.4"]
@@ -1199,13 +1325,18 @@ wheels = [{name = "no_version-1.0.0-py3-none-any.whl", url = "https://files.pyth
                 ("no-version", NOT_PINNED),
             ]
         );
-        assert!(pylock_lock("not toml").is_empty());
+        assert!(pylock_lock("not toml", "pylock.toml").is_empty());
         // A major version we do not know, and a file without one, are unread.
         assert!(pylock_lock(
-            "lock-version = \"2.0\"\n[[packages]]\nname = \"x\"\nversion = \"1.0.0\"\n"
+            "lock-version = \"2.0\"\n[[packages]]\nname = \"x\"\nversion = \"1.0.0\"\n",
+            "pylock.toml",
         )
         .is_empty());
-        assert!(pylock_lock("[[packages]]\nname = \"x\"\nversion = \"1.0.0\"\n").is_empty());
+        assert!(pylock_lock(
+            "[[packages]]\nname = \"x\"\nversion = \"1.0.0\"\n",
+            "pylock.toml"
+        )
+        .is_empty());
     }
 
     #[test]
@@ -1227,6 +1358,13 @@ wheels = [{name = "no_version-1.0.0-py3-none-any.whl", url = "https://files.pyth
              wheels = [{name = \"flask-3.1.0-py3-none-any.whl\", url = \"https://files.pythonhosted.org/packages/f/flask-3.1.0-py3-none-any.whl\"}]\n",
         )
         .unwrap();
+        // PEP 751 allows one lockfile per environment: `pylock.<name>.toml`.
+        std::fs::write(
+            dir.path().join("pylock.prod.toml"),
+            "lock-version = \"1.0\"\n[[packages]]\nname = \"starlette\"\nversion = \"0.41.3\"\n\
+             wheels = [{name = \"starlette-0.41.3-py3-none-any.whl\", url = \"https://files.pythonhosted.org/packages/s/starlette-0.41.3-py3-none-any.whl\"}]\n",
+        )
+        .unwrap();
         let (npm, _) = read_files(dir.path(), false, &["bun.lock"]);
         assert_eq!(targets(&npm), vec!["npm:a@1.0.0"]);
         let (npm, _) = read_files(dir.path(), false, &["package-lock.json"]);
@@ -1235,11 +1373,20 @@ wheels = [{name = "no_version-1.0.0-py3-none-any.whl", url = "https://files.pyth
         assert_eq!(targets(&pypi), vec!["pypi:requests==2.32.3"]);
         let (pypi, _) = read_files(dir.path(), false, &["pylock.toml"]);
         assert_eq!(targets(&pypi), vec!["pypi:flask==3.1.0"]);
-        // `read` still finds both.
+        let (pypi, _) = read_files(dir.path(), false, &["pylock.prod.toml"]);
+        assert_eq!(targets(&pypi), vec!["pypi:starlette==0.41.3"]);
+        assert_eq!(pypi[0].source, "pylock.prod.toml");
+        // `read` finds the fixed names and the named PEP 751 lockfiles, in
+        // a stable order (fixed names first, then the named ones sorted).
         let (all, _) = read(dir.path(), false);
         assert_eq!(
             targets(&all),
-            vec!["npm:a@1.0.0", "pypi:requests==2.32.3", "pypi:flask==3.1.0"]
+            vec![
+                "npm:a@1.0.0",
+                "pypi:requests==2.32.3",
+                "pypi:flask==3.1.0",
+                "pypi:starlette==0.41.3"
+            ]
         );
     }
 
