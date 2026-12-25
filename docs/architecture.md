@@ -48,6 +48,25 @@ KalaScan is one Rust binary (`src/main.rs`, a thin entry point over the library 
 
 Rules are data: `rules/builtin.toml` (116 regex rules), `rules/secrets.toml` (208 gitleaks patterns, opt-in), `rules/yara/` (GuardDog rules), `rules/popular_extensions.tsv`, `rules/popular_packages.tsv` and `rules/weights.toml` (score model v2) are embedded at compile time. See [detection-rules.md](detection-rules.md).
 
+## Runtime MCP gateway (`gateway/`, Python prototype)
+
+The Rust binary is a static auditor: `kalascan agent` reads agent configs, MCP server definitions and tool descriptors without running anything. The runtime gateway is a separate Python component in `gateway/` (Python >= 3.10, standard library only at runtime) that sits on the stdio pipe between an MCP client and one upstream MCP server. It is not compiled into the binary, not part of a release archive, and it changes no rule, score or verdict; `pip install -e gateway` installs it. The guide, policy reference and threat model are in [`gateway/README.md`](../gateway/README.md).
+
+```
+MCP client ──stdio JSON-RPC──▶ kalascan-gateway run ──stdio JSON-RPC──▶ upstream MCP server
+                                   │
+                                   ├─ policy.py     preset + overlay → allow / deny / approval per tool
+                                   ├─ injection.py  tools/list text and tools/call result text → findings
+                                   ├─ approval.py   request file → wait → consume operator decision
+                                   ├─ audit.py      redacted JSONL + SHA-256 hash chain
+                                   └─ proxy.py      stdio bridge, per-call worker, id-matched responses
+operator terminal ── kalascan-gateway approve ──▶ decisions/<id>.json in the approval directory
+```
+
+`initialize`, notifications and server-to-client requests pass through untouched; only `tools/list` responses and `tools/call` requests/responses are inspected (a `tools/call` runs in a worker thread so an approval wait does not block other traffic, and responses are matched by JSON-RPC id). A `deny` glob, an explicit tool action, a tier mapping, an allow glob and `default_action` are checked in that order (first match wins; `deny` is a hard deny). An `approval` call writes a request bound to `SHA-256(server, tool, arguments)`, waits for a decision written by the operator CLI, consumes it by renaming it into `consumed/` and only then forwards the original call unchanged; expiry, timeout, cancellation, a denial or a tampered/mis-signed decision all stop the call. `tool_call` is audited before forwarding and `tool_result` after, so `audit.fail_closed` can stop a call before the upstream sees it. Prompt-injection findings are flagged by default and can be set to block per stage (`on_tools_list`, `on_tool_result`) at a severity threshold; a blocked descriptor is removed from the list and quarantined for that session.
+
+The gateway reads the same JSON MCP config shapes the static audit does (`mcpServers`, VS Code `servers`, OpenCode `mcp`, `.claude.json` projects, MCP bundles) or a server given with `--command`, and refuses remote transports. It does not replace flare-vm-mcp's own tier/confirm/token policy; the `flare-vm-mcp` preset maps its 18 execute-tier tools to operator approval, and the upstream policy still has to accept the call. The fake MCP server and pytest suite in `gateway/tests/` cover the bridge end to end; CI runs them in the `gateway` job. What the prototype does not protect against (an agent with host shell/file access, a malicious upstream server, exfiltration through an allowed tool, heuristic detection and redaction limits, hash-chain rewrites) is listed in the gateway README.
+
 ## Scan pipeline
 
 `execute_scan_in` runs the same phases for the CLI, the API and the Action:

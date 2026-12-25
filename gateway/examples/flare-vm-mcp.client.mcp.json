@@ -1,0 +1,23 @@
+{
+  "mcpServers": {
+    "flare-vm-tools": {
+      "type": "stdio",
+      "command": "kalascan-gateway",
+      "args": [
+        "run",
+        "--config",
+        "/absolute/path/to/flare-vm-mcp.upstream.mcp.json",
+        "--server",
+        "flare-vm-tools",
+        "--preset",
+        "flare-vm-mcp",
+        "--policy",
+        "/absolute/path/to/gateway/examples/flare-vm-mcp.policy.json",
+        "--audit",
+        "/absolute/path/to/gateway-state/flare-audit.jsonl",
+        "--approval-dir",
+        "/absolute/path/to/gateway-state/approvals"
+      ]
+    }
+  }
+}

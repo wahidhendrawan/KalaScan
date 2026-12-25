@@ -1,0 +1,21 @@
+{
+  "mcpServers": {
+    "flare-vm-tools": {
+      "type": "stdio",
+      "command": "ssh",
+      "args": [
+        "-i",
+        "C:/Users/<HOST_USER>/.ssh/id_mcp_flare",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ServerAliveInterval=30",
+        "<VM_USER>@<VM_HOST_ONLY_IP>",
+        "C:\\MCP\\venv\\Scripts\\python.exe",
+        "C:\\MCP\\server.py"
+      ]
+    }
+  }
+}

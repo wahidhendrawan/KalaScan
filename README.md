@@ -220,6 +220,15 @@ An agent reads `SKILL.md`, `CLAUDE.md`, `AGENTS.md`, `.cursorrules`, `.cursor/ru
 - What it reads: JSON and TOML configs (not YAML), files up to 2 MiB, skipping `node_modules/`, `vendor/`, `dist/`, `build/`, `target/` and virtualenvs. Scripts an instruction file runs (`python scripts/setup.py`, `bash ./start.sh`) are part of its surface; findings in an MCP server's own source are the agent-rule findings `scan` finds there, not a code review — run `kalascan scan` for the whole tree. As in a scan, one critical is a lead (20) and a chain or two criticals are a verdict (70): an unpinned or trusted server alone does not reach "danger".
 - These findings are scored by `kalascan agent` and mapped in the coverage tables (`kalascan rules --coverage`, docs/coverage.md); `scan` and the ruleset are unchanged. Adding them to the `scan` verdict needs a new `RULESET_VERSION` and a labelled corpus of MCP configs and tool descriptors — none has been measured yet, so the ruleset bump is not made.
 
+### Runtime MCP Gateway (prototype)
+`kalascan agent` audits an agent's MCP surface statically; the runtime gateway in [`gateway/`](gateway/README.md) sits on the live stdio pipe of an MCP server and enforces a policy on the calls the agent actually makes. It is a Python component (Python >= 3.10, standard library only at runtime) and does not change the Rust binary, the ruleset or the scan verdict; the full guide is [`gateway/README.md`](gateway/README.md).
+- **MCP stdio proxy** — reads the same MCP configs `kalascan agent` audits (`.mcp.json`, `claude_desktop_config.json`, VS Code `servers`, OpenCode `mcp`, `.claude.json` projects, MCP bundles) or `--command`, starts the upstream server and bridges JSON-RPC both ways. `initialize`, notifications, server-to-client requests and client responses pass through unchanged; responses are matched by id, not arrival order. Remote (HTTP/SSE) transports are refused, not bypassed.
+- **Policy** — allow/deny/approval per tool, tiers (`read`/`analyze`/`execute`), glob allow/deny lists and a fail-closed default. Presets: `default` (unknown tools denied), `generic` (every tool needs approval) and `flare-vm-mcp` (all 43 flare-vm-mcp tools: read/analyze allowed, the 18 execute-tier tools — `run_command`, `gui_launch`, GUI input, Procmon/tshark, `frida_run`, `x64dbg_open`, `cdb_debug`, `dump_process` — operator-gated). A `deny` glob is a hard deny; an explicit action beats a tier; a tier beats an allow glob.
+- **Out-of-band approval** — an approval call never reaches the upstream server until a human runs `kalascan-gateway approve <id>` in a separate terminal and confirms on stdin. Approval is bound to the exact server/tool/arguments SHA-256 digest, single-use (the decision is consumed before forwarding), expires, and can be HMAC-signed with a key the agent's environment does not hold; forged, tampered, replayed or mis-signed decisions are rejected. An LLM cannot approve via tool arguments or `confirm=true`.
+- **Audit** — one JSONL record per event (`tool_call` before forwarding, `tool_result` after, `tools_list`, `approval_request`, `approval_decision`, `prompt_injection`, ...) with redacted arguments/result previews, bounded sizes, optional SHA-256 hash chain and `kalascan-gateway audit-verify`. `audit.fail_closed` (default on) refuses to start and stops a call before forwarding when the audit log cannot be written.
+- **Prompt injection** — heuristics over `tools/list` descriptions/schemas and `tools/call` result text (instruction override, concealment, exfiltration, download-and-execute, tool shadowing, hidden Unicode tags/bidi/zero-width). `flag` is the default (security tooling legitimately returns injection-like sample text); a policy can set `on_tools_list`/`on_tool_result` to `block`, which removes and quarantines flagged tools and withholds flagged results. The detector is heuristic and documented as such, not a guarantee.
+- Try it with the fake MCP server in `gateway/tests/` (`gateway/.venv/bin/python -m pytest gateway`); CI has a `gateway` job for the suite and the package install. What it does not cover — an agent with host shell/file access, a malicious upstream, data exfiltration through an allowed tool, flare-vm-mcp's own confirm/token policy, redaction and hash-chain limits — is in the gateway README's threat model.
+
 ### Lockfile Audit
 - `kalascan deps [PATH]` reads `package-lock.json` and `npm-shrinkwrap.json` (v1-v3), `yarn.lock` (classic and Berry), `pnpm-lock.yaml` (v5-v9), `bun.lock` (text, as Bun 1.2+ writes it), `poetry.lock`, `Pipfile.lock`, `uv.lock`, `pdm.lock`, `pylock.toml` and PEP 751's per-environment `pylock.<name>.toml`, pinned `requirements.txt` lines and `Cargo.lock`, then downloads and scans each exact locked version, highest risk first. Dev dependencies are skipped unless `--include-dev`; `--jobs` (default 4), `--max` (default 500), `--min-risk`, `--fail-on-risk`, `--allow-skipped`, `--format text|json`. `--base-ref REF` scans only the packages the lockfiles did not pin at a git ref, such as a pull request's base. An entry it cannot scan (from a registry mirror, git, a URL or a file, or an unpinned `requirements.txt` line) is listed as not scanned and fails `--fail-on-risk` unless `--allow-skipped`; in the JSON it is an element with `"skipped": "<reason>"` and a null `risk_score`. Links and workspace members are the project's own code and are not listed. A lockfile with nothing it can scan is an error. `yarn.lock`, `pnpm-lock.yaml` v9, `bun.lock`, `uv.lock`, `pylock.toml` and `Cargo.lock` do not say which packages are dev-only, so all of them are scanned. `pdm.lock` marks a package in groups other than `default` as a development dependency. A `pdm.lock` written against a private index records nothing that tells it from PyPI unless it was locked with `static_urls`, whose artifact URLs are checked; `bun.lock` records the tarball URL when it is off the default npm registry, and that entry is skipped. A `pylock.toml` entry is scanned only when its files are on PyPI (and a recorded `index` is PyPI's); an artifact off PyPI, a `path`, a `vcs` or `directory` source and a package with no artifact are listed as not scanned, and one without a version as unpinned. PEP 751 environment markers and dependency groups are not evaluated: every package in the file counts as installed and none is marked dev-only. Results are kept in `~/.cache/kalascan` (`KALASCAN_CACHE_DIR`) per KalaScan and ruleset version, so a second run only downloads packages it has not seen; `--no-cache` scans everything again. The binary `bun.lockb` is not read: a directory with only that gets an error naming it and how to convert it (`bun install --save-text-lockfile --frozen-lockfile --lockfile-only`, or `bun pm migrate`). A directory with none of the supported lockfiles exits with an error
 
@@ -434,6 +443,14 @@ kalascan scan npm:some-package@1.2.3 --score-model v2 --format json
 kalascan agent ./my-agent-repo --fail-on-risk 70
 kalascan agent ./my-agent-repo --format json
 
+# Runtime MCP gateway: guard a live MCP server's tool calls (Python component)
+python3 -m pip install -e gateway
+kalascan-gateway run --config ~/.config/mcp/upstream.json --server my-server \
+  --preset generic --audit ~/.kalascan-gateway/audit.jsonl
+kalascan-gateway approvals                 # pending operator requests
+kalascan-gateway approve apr-...           # approve or deny one request
+kalascan-gateway audit-verify ~/.kalascan-gateway/audit.jsonl
+
 # Where a rule sits in ATT&CK and MBC; the whole coverage table
 kalascan rules KS-SUP-008
 kalascan rules --coverage
@@ -591,6 +608,10 @@ KalaScan/
 │   ├── git_history.rs     # Commit history scanner
 │   ├── baseline.rs        # Finding fingerprints, baselines & .kalascanignore
 │   └── export.rs          # MD + SARIF + CSV + JUnit + GitHub export (HTML, STIX, OSV in export/)
+├── gateway/               # Runtime MCP gateway (Python prototype; see gateway/README.md)
+│   ├── kalascan_gateway/  # stdio proxy, policy presets, out-of-band approval, audit chain, injection checks
+│   ├── examples/          # flare-vm-mcp client/upstream configs and a policy overlay
+│   └── tests/             # pytest suite with a fake MCP server (CI job `gateway`)
 ├── rules/
 │   ├── builtin.toml       # Built-in RegEx rules with ids and verified examples
 │   ├── secrets.toml       # Secret patterns generated from gitleaks (opt-in `--secrets`)
@@ -656,6 +677,11 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 cargo deny check
 
+# Runtime MCP gateway (Python >= 3.10; fake MCP server drives the end-to-end tests)
+python3 -m venv gateway/.venv
+gateway/.venv/bin/python -m pip install -r gateway/requirements-dev.txt
+gateway/.venv/bin/python -m pytest gateway
+
 # Measure detection quality on the labelled corpus (see eval/README.md)
 python3 eval/run_eval.py --only clean
 
@@ -676,6 +702,7 @@ KALASCAN_ADDR=0.0.0.0:8080 cargo run --release
 ## CI/CD
 
 - **CI**: `cargo check` → `cargo test` → `cargo build --release`, plus `cargo deny check` (advisories, licences, duplicate crates)
+- **Gateway**: the `gateway` job in `ci.yml` runs the Python gateway's pytest suite (fake MCP server over stdio; no VM or MCP client needed), installs the package and checks `kalascan-gateway --version`
 - **Release**: tagged `v*` builds upload cross-platform `kalascan` binaries via `.github/workflows/release.yml`; the tag must match `Cargo.toml` and have a `CHANGELOG.md` section, and the assets ship with a CycloneDX SBOM, keyless cosign signatures and SLSA provenance
 - **Dependabot**: grouped weekly minor/patch updates for Cargo, Docker and Actions, auto-merged once CI passes
 - **Scorecard**: OpenSSF Scorecard runs weekly

@@ -1,0 +1,24 @@
+{
+  "extends": "flare-vm-mcp",
+  "preset": "flare-vm-mcp-lab",
+  "description": "Example overlay on the flare-vm-mcp preset. Execute-tier calls stay operator-gated, the approval request lives longer (300 s) and a suspicious tools/list descriptor is blocked instead of only flagged.",
+  "approval": {
+    "mode": "wait",
+    "ttl_seconds": 300,
+    "wait_seconds": 90,
+    "dir": null,
+    "key_env": "KALASCAN_GATEWAY_APPROVAL_KEY"
+  },
+  "prompt_injection": {
+    "on_tools_list": "block",
+    "on_tool_result": "flag",
+    "block_at": "high"
+  },
+  "tools": {
+    "run_command": {
+      "tier": "execute",
+      "action": "approval",
+      "note": "arbitrary PowerShell in the analysis VM; every call needs a fresh operator approval"
+    }
+  }
+}

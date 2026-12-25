@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "preset": "default",
+  "description": "Fail-closed baseline. A tool is callable only when a policy layer gives it a tier, an explicit action or an allow pattern; any other tool is denied. Thresholds and limits are the safe defaults.",
+  "default_action": "deny",
+  "tiers": {
+    "read": "allow",
+    "analyze": "allow",
+    "execute": "approval"
+  },
+  "tier_risk": {
+    "read": "low",
+    "analyze": "medium",
+    "execute": "high"
+  },
+  "allow": [],
+  "deny": [],
+  "tools": {},
+  "approval": {
+    "mode": "wait",
+    "ttl_seconds": 120,
+    "wait_seconds": 45,
+    "dir": null,
+    "key_env": "KALASCAN_GATEWAY_APPROVAL_KEY"
+  },
+  "audit": {
+    "enabled": true,
+    "path": null,
+    "hash_chain": true,
+    "max_argument_chars": 2048,
+    "max_result_chars": 512,
+    "fail_closed": true,
+    "fsync": true
+  },
+  "prompt_injection": {
+    "enabled": true,
+    "on_tools_list": "flag",
+    "on_tool_result": "flag",
+    "block_at": "high",
+    "max_scan_chars": 262144,
+    "extra_patterns": []
+  },
+  "limits": {
+    "max_message_bytes": 4194304,
+    "max_upstream_message_bytes": 33554432
+  }
+}
+
