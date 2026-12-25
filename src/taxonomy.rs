@@ -13,7 +13,8 @@
 
 use crate::attack::{self, AttackTechnique};
 use crate::{
-    agent, correlate, cve, iocs, obfuscator, registry, reputation, sandbox, scanner, workflow,
+    agent, agent_audit, correlate, cve, iocs, obfuscator, registry, reputation, sandbox, scanner,
+    workflow,
 };
 
 /// MBC objective a technique serves, `(id, name)`.
@@ -192,6 +193,12 @@ pub const CODE_FINDINGS: &[&str] = &[
     agent::TAG_TEXT, agent::INVISIBLE, agent::COMMENT_DIRECTIVE, agent::CONCEAL, agent::OVERRIDE,
     agent::SECRET_PATH, agent::MALICIOUS_INSTRUCTION, agent::CONFIG_REMOTE_CODE,
     agent::SETUP_THROWAWAY_HOST, agent::SETUP_LOCKED_ARCHIVE,
+    agent_audit::MCP_UNPINNED, agent_audit::MCP_INSECURE_REMOTE, agent_audit::MCP_SECRET,
+    agent_audit::PERM_BYPASS, agent_audit::PERM_SANDBOX, agent_audit::PERM_SHELL,
+    agent_audit::PERM_WILDCARD, agent_audit::PERM_FS, agent_audit::PERM_AUTO,
+    agent_audit::PERM_TRUSTED, agent_audit::PERM_ALL_MCP, agent_audit::PERM_EDIT,
+    agent_audit::TOOL_SHADOW, agent_audit::TOOL_SENSITIVE, agent_audit::TOOL_HINT,
+    agent_audit::TOOL_POISON,
     correlate::ZIP_SLIP, correlate::CREDENTIAL_EXFIL, correlate::DOWNLOAD_EXECUTE, correlate::REMOTE_FILE_WRITE,
     correlate::REVERSE_SHELL, correlate::DROP_EXECUTE, correlate::INSTALL_EXFIL, correlate::RECON_BEACON,
     correlate::OBFUSCATED_EXEC, correlate::INSTALL_PAYLOAD, correlate::INSTALL_RECON_CHAIN, correlate::REMOTE_CODE,
@@ -293,6 +300,10 @@ pub fn coverage_markdown() -> String {
         "ATT&CK technique ids follow Enterprise ATT&CK v20.1. The MBC objective (Malware Behavior Catalog v3.1) ",
         "follows the technique's tactic; obfuscation is Anti-Static Analysis. A vector is listed only when the ",
         "finding is evidence of how the code reached the package.\n\n",
+        "The `Agent MCP: …`, `Agent Permission: …` and `Agent Tool: …` findings (and `Chain: MCP Tool Poisoning`) ",
+        "are raised by `kalascan agent` from agent configs and tool descriptors and listed below as code findings. ",
+        "That command scores them with the same model, but they are not part of `scan`'s verdict or the measured ",
+        "ruleset: a labelled corpus of MCP configs and tool descriptors has not been measured for a ruleset bump.\n\n",
         "| Finding | Source | ATT&CK | MBC objective | Vector |\n|---|---|---|---|---|\n",
     ));
     for rule in scanner::build_rules().iter() {
@@ -347,6 +358,7 @@ mod tests {
         let rules = scanner::build_rules();
         for module in [
             "agent",
+            "agent_audit",
             "correlate",
             "cve",
             "iocs",
@@ -398,5 +410,33 @@ mod tests {
             committed == coverage_markdown(),
             "docs/coverage.md is stale: run `kalascan rules --coverage > docs/coverage.md`"
         );
+    }
+
+    /// The agent surface `kalascan agent` audits is in the coverage tables
+    /// with a written-out mapping, even though `scan` does not score it yet.
+    #[test]
+    fn agent_surface_findings_are_covered() {
+        let md = coverage_markdown();
+        for name in [
+            agent_audit::MCP_UNPINNED,
+            agent_audit::MCP_INSECURE_REMOTE,
+            agent_audit::MCP_SECRET,
+            agent_audit::PERM_BYPASS,
+            agent_audit::PERM_SANDBOX,
+            agent_audit::PERM_SHELL,
+            agent_audit::PERM_WILDCARD,
+            agent_audit::PERM_FS,
+            agent_audit::PERM_AUTO,
+            agent_audit::PERM_TRUSTED,
+            agent_audit::PERM_ALL_MCP,
+            agent_audit::PERM_EDIT,
+            agent_audit::TOOL_SHADOW,
+            agent_audit::TOOL_SENSITIVE,
+            agent_audit::TOOL_HINT,
+            agent_audit::TOOL_POISON,
+        ] {
+            assert!(attack::is_mapped(name), "{name} has no mapping");
+            assert!(md.contains(name), "{name} is missing from coverage.md");
+        }
     }
 }

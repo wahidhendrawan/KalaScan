@@ -686,6 +686,28 @@ fn agent_audits_the_mcp_surface_of_a_directory() {
     ] {
         assert!(findings.contains(&name), "{name}: {findings:?}");
     }
+    // The agent findings carry the written-out ATT&CK/MBC mapping, as the
+    // findings of `scan` do.
+    let finding = |name: &str| {
+        v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["matched_pattern"] == name)
+            .unwrap_or_else(|| panic!("no finding {name}"))
+    };
+    assert_eq!(
+        finding("Agent MCP: Unpinned Server Package")["attack"][0]["id"],
+        "T1195.001"
+    );
+    assert_eq!(
+        finding("Agent Permission: Approval Prompts Bypassed")["attack"][0]["id"],
+        "T1685"
+    );
+    assert_eq!(
+        finding("Agent Permission: Approval Prompts Bypassed")["mbc"][0],
+        "OB0006 Defense Evasion"
+    );
     assert!(v["permissions"]
         .as_array()
         .unwrap()

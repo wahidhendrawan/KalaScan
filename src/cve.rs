@@ -104,7 +104,9 @@ pub fn locked_packages(
     root: &Path,
     mut manifest: Vec<DependencyPackage>,
 ) -> Vec<DependencyPackage> {
-    let (pinned, elsewhere) = crate::lockfile::read_with(true, |name| read_manifest(root, name));
+    let names = crate::lockfile::discover(root);
+    let (pinned, elsewhere) =
+        crate::lockfile::read_with(true, &names, |name| read_manifest(root, name));
     let mut seen = std::collections::BTreeSet::new();
     let locked: Vec<DependencyPackage> = pinned
         .into_iter()

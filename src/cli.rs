@@ -228,7 +228,7 @@ pub enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         command: Vec<String>,
     },
-    /// Scan every dependency a lockfile pins (package-lock.json, npm-shrinkwrap.json, yarn.lock, pnpm-lock.yaml, bun.lock, poetry.lock, Pipfile.lock, uv.lock, pdm.lock, pylock.toml, requirements.txt, Cargo.lock)
+    /// Scan every dependency a lockfile pins (package-lock.json, npm-shrinkwrap.json, yarn.lock, pnpm-lock.yaml, bun.lock, poetry.lock, Pipfile.lock, uv.lock, pdm.lock, pylock.toml or pylock.<name>.toml, requirements.txt, Cargo.lock)
     Deps {
         /// Directory holding the lockfile(s)
         #[arg(default_value = ".")]

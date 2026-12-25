@@ -71,6 +71,8 @@ The attack tree of Ladisa et al., *SoK: Taxonomy of Attacks on Open-Source Softw
 
 ATT&CK technique ids follow Enterprise ATT&CK v20.1. The MBC objective (Malware Behavior Catalog v3.1) follows the technique's tactic; obfuscation is Anti-Static Analysis. A vector is listed only when the finding is evidence of how the code reached the package.
 
+The `Agent MCP: …`, `Agent Permission: …` and `Agent Tool: …` findings (and `Chain: MCP Tool Poisoning`) are raised by `kalascan agent` from agent configs and tool descriptors and listed below as code findings. That command scores them with the same model, but they are not part of `scan`'s verdict or the measured ruleset: a labelled corpus of MCP configs and tool descriptors has not been measured for a ruleset bump.
+
 | Finding | Source | ATT&CK | MBC objective | Vector |
 |---|---|---|---|---|
 | Discord Webhook | KS-EXF-001 | T1567.004 | OB0010 Exfiltration | - |
@@ -199,6 +201,22 @@ ATT&CK technique ids follow Enterprise ATT&CK v20.1. The MBC objective (Malware 
 | Chain: Agent Config Runs Remote Code | code | T1105, T1059 | OB0004 Command and Control, OB0009 Execution | - |
 | Chain: Agent Setup from Throwaway Host | code | T1204.002, T1105 | OB0009 Execution, OB0004 Command and Control | - |
 | Chain: Agent Setup from Password-Protected Archive | code | T1204.002, T1027.013 | OB0009 Execution, OB0002 Anti-Static Analysis | - |
+| Agent MCP: Unpinned Server Package | code | T1195.001 | - | - |
+| Agent MCP: Insecure Remote Server | code | T1071, T1557 | OB0004 Command and Control, OB0005 Credential Access | - |
+| Agent MCP: Hard-coded Secret in Config | code | T1552.001 | OB0005 Credential Access | - |
+| Agent Permission: Approval Prompts Bypassed | code | T1685 | OB0006 Defense Evasion | - |
+| Agent Permission: Sandbox Disabled | code | T1685 | OB0006 Defense Evasion | - |
+| Agent Permission: Unrestricted Shell Grant | code | T1059 | OB0009 Execution | - |
+| Agent Permission: Wildcard Tool Grant | code | - | - | - |
+| Agent Permission: Broad Filesystem Access | code | T1005 | OB0003 Collection | - |
+| Agent Permission: Auto-Approved MCP Tools | code | T1685 | OB0006 Defense Evasion | - |
+| Agent Permission: Trusted MCP Server | code | T1685 | OB0006 Defense Evasion | - |
+| Agent Permission: All Project MCP Servers Enabled | code | T1195.001 | - | - |
+| Agent Permission: Auto-Accept Edits | code | T1685 | OB0006 Defense Evasion | - |
+| Agent Tool: Tool Shadowing Instruction | code | - | - | - |
+| Agent Tool: Sensitive Data Access | code | T1552.001, T1005 | OB0005 Credential Access, OB0003 Collection | - |
+| Agent Tool: Risk Hint Mismatch | code | T1036 | OB0006 Defense Evasion | - |
+| Chain: MCP Tool Poisoning | code | T1195.001 | - | - |
 | Zip Slip: Archive Extraction Without Path Validation | code | - | - | - |
 | Chain: Credential Exfiltration | code | T1552, T1041 | OB0005 Credential Access, OB0010 Exfiltration | - |
 | Chain: Download and Execute | code | T1105, T1059 | OB0004 Command and Control, OB0009 Execution | - |

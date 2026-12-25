@@ -179,7 +179,7 @@ fn skipped_summary(skipped: &[lockfile::Locked]) -> String {
     let mut counts = std::collections::BTreeMap::new();
     for p in skipped {
         *counts
-            .entry((p.source, p.skipped.unwrap_or_default()))
+            .entry((p.source.as_str(), p.skipped.unwrap_or_default()))
             .or_insert(0usize) += 1;
     }
     let counts = counts
@@ -223,8 +223,8 @@ pub(crate) async fn run_deps_command(
         };
         anyhow::bail!(
             "no package-lock.json, npm-shrinkwrap.json, yarn.lock, pnpm-lock.yaml, bun.lock, \
-             poetry.lock, Pipfile.lock, uv.lock, pdm.lock, pylock.toml, pinned requirements.txt \
-             or Cargo.lock in {}{bun_lockb}",
+             poetry.lock, Pipfile.lock, uv.lock, pdm.lock, pylock.toml or pylock.<name>.toml, \
+             pinned requirements.txt or Cargo.lock in {}{bun_lockb}",
             path.display()
         );
     }
@@ -661,22 +661,6 @@ fn agent_report_text(report: &crate::agent_audit::AuditReport) -> String {
     out
 }
 
-/// Whether a `-r` / `--requirement` file is a PEP 751 lockfile: named
-/// `pylock.toml` (or `pylock.<name>.toml`), or starting with `lock-version`.
-fn is_pylock(file: &str, text: &str) -> bool {
-    let name = std::path::Path::new(file)
-        .file_name()
-        .map(|n| n.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    let named = name == "pylock.toml" || (name.starts_with("pylock.") && name.ends_with(".toml"));
-    named
-        || text
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty() && !l.starts_with('#'))
-            .is_some_and(|l| l.starts_with("lock-version"))
-}
-
 /// PDM's verb and its index: `pdm -p dir install` has project flags before it.
 fn pdm_verb(args: &[&str]) -> Option<(usize, &'static str)> {
     const VERBS: &[&str] = &[
@@ -723,14 +707,24 @@ fn pdm_verb(args: &[&str]) -> Option<(usize, &'static str)> {
     None
 }
 
-/// A PDM install that would read a lockfile other than `pdm.lock` /
-/// `pylock.toml`, which the guard cannot audit.
-fn pdm_custom_lockfile(args: &[&str]) -> bool {
-    args.iter().any(|a| {
-        *a == "-L"
-            || *a == "--lockfile"
-            || a.starts_with("--lockfile=")
-            || (a.starts_with("-L") && a.len() > 2)
+/// The lockfile a PDM command names with `-L` / `--lockfile` or in
+/// `PDM_LOCKFILE`, which PDM reads instead of `pdm.lock`.
+fn pdm_custom_lockfile(args: &[&str]) -> Option<String> {
+    let mut named = None;
+    let mut iter = args.iter().copied();
+    while let Some(arg) = iter.next() {
+        if arg == "-L" || arg == "--lockfile" {
+            named = iter.next().map(str::to_string);
+        } else if let Some(value) = arg.strip_prefix("--lockfile=") {
+            named = Some(value.to_string());
+        } else if let Some(value) = arg.strip_prefix("-L").filter(|v| !v.is_empty()) {
+            named = Some(value.to_string());
+        }
+    }
+    named.or_else(|| {
+        std::env::var("PDM_LOCKFILE")
+            .ok()
+            .filter(|value| !value.is_empty())
     })
 }
 
@@ -897,8 +891,8 @@ fn install_targets(command: &[String]) -> anyhow::Result<Option<Vec<String>>> {
                         .map_err(|e| anyhow::anyhow!("cannot read {}: {}", file, e))?;
                     // PEP 751: `pip install -r pylock.toml` installs what the
                     // lockfile pins, so audit those entries directly.
-                    if is_pylock(file, &text) {
-                        let entries = lockfile::parse("pylock.toml", &text);
+                    if lockfile::is_pylock(file, &text) {
+                        let entries = lockfile::parse(file, &text);
                         if entries.is_empty() {
                             return Err(anyhow::anyhow!(
                                 "kalascan guard cannot audit the pylock file {file}: it holds no \
@@ -951,19 +945,15 @@ fn install_targets(command: &[String]) -> anyhow::Result<Option<Vec<String>>> {
             };
             match verb {
                 "install" | "sync" => {
-                    // A lockfile named on the command line or in the
-                    // environment is not one `locked_install` audits, and
-                    // `install --plugins` installs PDM plugins outside it.
-                    if pdm_custom_lockfile(&args)
-                        || std::env::var_os("PDM_LOCKFILE").is_some()
-                        || (verb == "install" && args.contains(&"--plugins"))
-                    {
+                    // `install --plugins` installs PDM plugins outside any
+                    // lockfile. A lockfile named with `-L` / `PDM_LOCKFILE`
+                    // is checked by `locked_install`, which audits a PEP 751
+                    // `pylock.<name>.toml` and refuses any other name.
+                    if verb == "install" && args.contains(&"--plugins") {
                         return Err(anyhow::anyhow!(
-                            "kalascan guard cannot audit `{}`: a custom PDM lockfile (`-L` / \
-                             `--lockfile` or PDM_LOCKFILE) or `--plugins` installs packages \
-                             outside the pdm.lock / pylock.toml it can read; use `pdm install` \
-                             or `pdm sync` without them, or run the command without \
-                             `kalascan guard --` to install anyway",
+                            "kalascan guard cannot audit `{}`: `--plugins` installs PDM plugins \
+                             outside the lockfile; run the command without `kalascan guard --` \
+                             to install anyway",
                             command.join(" ")
                         ));
                     }
@@ -1205,55 +1195,85 @@ fn locked_install(command: &[String], dir: &std::path::Path) -> anyhow::Result<b
         .file_stem()
         .map(|n| n.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
+    let own = |names: &[&str]| -> Vec<String> { names.iter().map(|n| (*n).to_string()).collect() };
     let npm = "package.json";
     let (ecosystem, manifest, lockfiles, lock) = match prog.as_str() {
         "npm" => (
             "npm",
             npm,
-            &["package-lock.json", "npm-shrinkwrap.json"][..],
+            own(&["package-lock.json", "npm-shrinkwrap.json"]),
             "`npm install --package-lock-only --ignore-scripts` writes package-lock.json",
         ),
         "pnpm" => (
             "npm",
             npm,
-            &["pnpm-lock.yaml"][..],
+            own(&["pnpm-lock.yaml"]),
             "`pnpm install --lockfile-only` writes pnpm-lock.yaml",
         ),
         "yarn" => (
             "npm",
             npm,
-            &["yarn.lock"][..],
+            own(&["yarn.lock"]),
             "`yarn install --mode update-lockfile` writes yarn.lock",
         ),
         // Bun migrates a yarn, pnpm or npm lockfile when there is no bun.lock.
         "bun" => (
             "npm",
             npm,
-            &[
+            own(&[
                 "bun.lock",
                 "yarn.lock",
                 "pnpm-lock.yaml",
                 "package-lock.json",
                 "npm-shrinkwrap.json",
-            ][..],
+            ]),
             "`bun install --lockfile-only` writes bun.lock",
         ),
         // PDM reads pdm.lock, or pylock.toml when the project selects the
-        // PEP 751 format (`[tool.pdm.lock] format = "pylock"`).
-        "pdm" => (
-            "pypi",
-            "pyproject.toml",
-            &["pdm.lock", "pylock.toml"][..],
-            "`pdm lock` writes pdm.lock (or `pdm export -f pylock -o pylock.toml`)",
-        ),
+        // PEP 751 format (`[tool.pdm.lock] format = "pylock"`). `-L` /
+        // `--lockfile` or PDM_LOCKFILE names another one: a PEP 751
+        // `pylock.<name>.toml` in the project directory is audited; any
+        // other name is not one the guard can read.
+        "pdm" => {
+            let mut names = own(&["pdm.lock", "pylock.toml"]);
+            let args: Vec<&str> = command.iter().skip(1).map(String::as_str).collect();
+            if let Some(path) = pdm_custom_lockfile(&args) {
+                let path = std::path::Path::new(&path);
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let in_root = path
+                    .parent()
+                    .is_none_or(|p| p.as_os_str().is_empty() || p == std::path::Path::new("."));
+                if !in_root || !(name == "pdm.lock" || lockfile::is_pylock_name(&name)) {
+                    anyhow::bail!(
+                        "kalascan guard cannot audit `{}`: it reads the PDM lockfile `{}` named \
+                         with `-L` / `--lockfile` or PDM_LOCKFILE, and the guard can audit only \
+                         `pdm.lock`, `pylock.toml` or a PEP 751 `pylock.<name>.toml` in the \
+                         project directory; run the command without `kalascan guard --` to \
+                         install anyway",
+                        command.join(" "),
+                        path.display()
+                    );
+                }
+                names = vec![name];
+            }
+            (
+                "pypi",
+                "pyproject.toml",
+                names,
+                "`pdm lock` writes pdm.lock (or `pdm export -f pylock -o pylock.toml`)",
+            )
+        }
         _ => (
             "pypi",
             "pyproject.toml",
-            &["uv.lock"][..],
+            own(&["uv.lock"]),
             "`uv lock` writes uv.lock",
         ),
     };
-    let (locked, mut skipped) = lockfile::read_files(dir, true, lockfiles);
+    let (locked, mut skipped) = lockfile::read_named(dir, true, &lockfiles);
     skipped.retain(|p| p.ecosystem == ecosystem);
     if !skipped.is_empty() {
         anyhow::bail!(
@@ -2118,12 +2138,14 @@ mod guard_tests {
             "pdm add ./local",
             "pdm add -e .",
             "pdm install --plugins",
-            "pdm install -L other.lock",
-            "pdm sync --lockfile=other.lock",
             "pdm python install 3.12",
         ] {
             assert!(refused(cmd), "{cmd}");
         }
+        // A named PDM lockfile is checked by `locked_install`, which audits a
+        // PEP 751 `pylock.<name>.toml` and refuses any other name.
+        assert_eq!(targets("pdm install -L pylock.prod.toml"), Some(vec![]));
+        assert_eq!(targets("pdm sync --lockfile=other.lock"), Some(vec![]));
         // `pip install -r pylock.toml` audits the packages the lockfile pins.
         let dir = tempfile::tempdir().unwrap();
         let pylock = dir.path().join("pylock.toml");
@@ -2213,6 +2235,47 @@ mod guard_tests {
             "[tool.pdm.dev-dependencies]\ntest = [\"pytest\"]\n",
         );
         assert!(locked_install(&argv("pdm install"), dir.path()).is_err());
+        // PDM reads a lockfile named with `-L` / `--lockfile`: a PEP 751
+        // `pylock.<name>.toml` in the project directory is audited.
+        write(
+            "pylock.prod.toml",
+            "lock-version = \"1.0\"\n[[packages]]\nname = \"pytest\"\nversion = \"8.3.4\"\n\
+             wheels = [{name = \"pytest-8.3.4-py3-none-any.whl\", url = \"https://files.pythonhosted.org/packages/p/pytest-8.3.4-py3-none-any.whl\"}]\n",
+        );
+        for cmd in [
+            "pdm sync -L pylock.prod.toml",
+            "pdm install --lockfile pylock.prod.toml",
+            "pdm install --lockfile=pylock.prod.toml",
+            "pdm -p app install -Lpylock.prod.toml",
+        ] {
+            assert!(locked_install(&argv(cmd), dir.path()).unwrap(), "{cmd}");
+        }
+        // A named PEP 751 file outside the project directory is not audited,
+        // and neither is a custom PDM lockfile of another name.
+        let outside = tempfile::tempdir().unwrap();
+        let outside_pylock = outside.path().join("pylock.prod.toml");
+        std::fs::copy(dir.path().join("pylock.prod.toml"), &outside_pylock).unwrap();
+        let refused = locked_install(
+            &argv(&format!("pdm install -L {}", outside_pylock.display())),
+            dir.path(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            refused.contains("cannot audit") && refused.contains("pylock.prod.toml"),
+            "{refused}"
+        );
+        write(
+            "pdm.prod.lock",
+            "[[package]]\nname = \"pytest\"\nversion = \"8.3.4\"\n",
+        );
+        let refused = locked_install(&argv("pdm install -L pdm.prod.lock"), dir.path())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("cannot audit") && refused.contains("pdm.prod.lock"),
+            "{refused}"
+        );
     }
 
     #[test]

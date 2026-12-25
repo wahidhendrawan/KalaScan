@@ -1973,6 +1973,23 @@ mod tests {
         assert!(has(&report, MCP_UNPINNED));
         assert!(has(&report, MCP_INSECURE_REMOTE));
         assert!(has(&report, MCP_SECRET));
+        // Each finding carries the written-out ATT&CK/MBC mapping of its
+        // name (`attack::FINDING_TABLE`), not a keyword guess.
+        let attacks = |name: &str| {
+            report
+                .findings
+                .iter()
+                .find(|f| f.finding.matched_pattern == name)
+                .unwrap_or_else(|| panic!("no finding {name}"))
+                .rule
+                .attack
+                .iter()
+                .map(|t| t.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(attacks(MCP_UNPINNED), ["T1195.001"]);
+        assert_eq!(attacks(MCP_INSECURE_REMOTE), ["T1071", "T1557"]);
+        assert_eq!(attacks(MCP_SECRET), ["T1552.001"]);
         assert_eq!(report.risk_score, 15, "{:?}", names(&report));
         let file = report.files.iter().find(|f| f.path == ".mcp.json").unwrap();
         assert_eq!((file.kind, file.findings), ("mcp_config", 3));
