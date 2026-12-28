@@ -37,17 +37,32 @@ RUN apt-get update -qq && \
     apt-get install -y -qq --no-install-recommends ca-certificates git curl && \
     rm -rf /var/lib/apt/lists/*
 
+# Unprivileged runtime user (UID/GID 10001). The database and scan history
+# live in /data (KALASCAN_HOME), which this user owns; mount a volume there
+# to keep them across containers. The server never needs root.
+#
+# The opt-in `--sandbox` pass drives the Docker CLI. This image does not ship
+# a Docker CLI, and granting the container's user access to the host socket
+# (mount /var/run/docker.sock plus --group-add for its group) is equivalent
+# to host root: do it only when you mean to, see docs/web-ui-security.md.
+RUN groupadd --gid 10001 kalascan && \
+    useradd --uid 10001 --gid kalascan --home-dir /data \
+        --shell /usr/sbin/nologin --no-create-home kalascan && \
+    mkdir -p /data /app && \
+    chown -R kalascan:kalascan /data /app
+
 COPY --from=builder /app/target/release/kalascan /usr/local/bin/kalascan
 
 WORKDIR /app
-# No USER: the server keeps kalascan.db in /app (or KALASCAN_HOME), and a
-# volume the root image has written there could not be opened by another
-# user; --sandbox also needs the mounted Docker socket. Running as a user of
-# your own is `docker run --user`, see README "Run with Docker".
+# Default to the non-root user. A volume created here is owned by the same
+# uid; a host bind mount must be writable by it (or `--user` matched to it).
+USER kalascan
 EXPOSE 3000
 # The binary defaults to loopback; inside a container the port must be
 # reachable. Startup still refuses this without KALASCAN_TOKEN or users.
-ENV KALASCAN_ADDR=0.0.0.0:3000
+ENV KALASCAN_ADDR=0.0.0.0:3000 \
+    KALASCAN_HOME=/data \
+    HOME=/data
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
     CMD curl -sf http://127.0.0.1:3000/healthz || exit 1

@@ -12,13 +12,27 @@ from pathlib import Path
 import pytest
 
 from kalascan_gateway.approval import (
+    ALLOW_UNSIGNED_ENV,
     DEFAULT_KEY_ENV,
     ApprovalError,
     ApprovalManager,
     action_digest,
+    allow_unsigned_from_env,
     sign_decision,
     verify_decision_signature,
 )
+
+TEST_KEY = "unit-test-approval-key"
+
+
+@pytest.fixture(autouse=True)
+def _default_approval_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Decisions are fail-closed, so every test starts with a shared key.
+
+    Tests that exercise the no-key path delete the variable explicitly.
+    """
+
+    monkeypatch.setenv(DEFAULT_KEY_ENV, TEST_KEY)
 
 
 def make_manager(tmp_path: Path, **kwargs) -> ApprovalManager:
@@ -68,7 +82,8 @@ def test_create_request_files_and_operator_allow(tmp_path: Path) -> None:
     assert loaded.action_sha256 == request.action_sha256
     decision = operator.write_decision(loaded, "allow", reason="looks fine")
     assert decision["decision"] == "allow"
-    assert "hmac" not in decision  # no key configured: no signature is written
+    assert decision["hmac"].startswith("hmac-sha256=")
+    assert TEST_KEY not in json.dumps(decision)
 
     outcome = manager.wait_for_decision(request)
     assert outcome.decision == "allow"
@@ -200,11 +215,83 @@ def test_hmac_wrong_key_and_missing_key_are_rejected(tmp_path: Path, monkeypatch
     manager3 = make_manager(tmp_path / "unsigned", ttl_seconds=10, wait_seconds=0.25, poll_interval=0.02)
     request3 = create_request(manager3)
     monkeypatch.delenv(DEFAULT_KEY_ENV, raising=False)
-    operator3 = make_manager(tmp_path / "unsigned")
+    # The operator uses the explicit hatch, so the written decision is unsigned;
+    # a gateway that has a key still rejects it.
+    operator3 = make_manager(tmp_path / "unsigned", allow_unsigned=True)
     operator3.write_decision(operator3.load_request(request3.id), "allow")
     outcome3 = manager3.wait_for_decision(request3)
     assert outcome3.decision == "timeout"
     assert any("signature" in attempt for attempt in outcome3.invalid_attempts)
+
+
+def test_no_key_is_fail_closed_and_escape_hatch_is_explicit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(DEFAULT_KEY_ENV, raising=False)
+
+    # `approve` cannot record a decision without a key ...
+    closed = make_manager(tmp_path / "closed", ttl_seconds=10, wait_seconds=0.25, poll_interval=0.02)
+    assert closed.signing_mode == "missing-key"
+    request = create_request(closed)
+    operator = make_manager(tmp_path / "closed")
+    with pytest.raises(ApprovalError, match="approval signing key is not set"):
+        operator.write_decision(operator.load_request(request.id), "allow")
+    assert not operator.decision_path(request.id).exists()
+
+    # ... and a gateway without one rejects even a decision file written by the
+    # escape-hatch operator: unsigned is not accepted silently.
+    operator_open = make_manager(tmp_path / "closed", allow_unsigned=True)
+    assert operator_open.signing_mode == "unsigned-allowed"
+    unsigned = operator_open.write_decision(operator_open.load_request(request.id), "allow")
+    assert "hmac" not in unsigned
+    outcome = closed.wait_for_decision(request)
+    assert outcome.decision == "timeout"
+    assert any("signature" in attempt or "signing key" in attempt for attempt in outcome.invalid_attempts)
+    assert list(closed.rejected_dir.glob(f"{request.id}.*.json"))
+
+    # Escape hatch on both sides: the unsigned decision is accepted, explicitly.
+    open_gateway = make_manager(
+        tmp_path / "open", ttl_seconds=10, wait_seconds=10, allow_unsigned=True
+    )
+    request2 = create_request(open_gateway)
+    operator2 = make_manager(tmp_path / "open", allow_unsigned=True)
+    decision = operator2.write_decision(operator2.load_request(request2.id), "allow", reason="dev")
+    assert "hmac" not in decision
+    assert open_gateway.wait_for_decision(request2).decision == "allow"
+
+
+def test_escape_hatch_does_not_weaken_a_configured_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(DEFAULT_KEY_ENV, "real-key")
+    manager = make_manager(
+        tmp_path, ttl_seconds=10, wait_seconds=0.25, poll_interval=0.02, allow_unsigned=True
+    )
+    assert manager.signing_mode == "hmac-sha256"
+    request = create_request(manager)
+    operator = make_manager(tmp_path, allow_unsigned=True)
+    operator.write_decision(operator.load_request(request.id), "allow")
+    path = manager.decision_path(request.id)
+    unsigned = json.loads(path.read_text(encoding="utf-8"))
+    unsigned.pop("hmac")
+    path.write_text(json.dumps(unsigned), encoding="utf-8")
+    outcome = manager.wait_for_decision(request)
+    assert outcome.decision == "timeout"
+    assert any("signature" in attempt for attempt in outcome.invalid_attempts)
+
+    # A properly signed decision is still accepted with the hatch on.
+    request2 = create_request(manager)
+    operator.write_decision(operator.load_request(request2.id), "allow")
+    assert manager.wait_for_decision(request2).decision == "allow"
+
+
+def test_allow_unsigned_env_is_parsed_strictly() -> None:
+    assert ALLOW_UNSIGNED_ENV == "KALASCAN_GATEWAY_ALLOW_UNSIGNED_APPROVALS"
+    assert allow_unsigned_from_env({}) is False
+    for value in ("1", "true", "TRUE", "yes", "on"):
+        assert allow_unsigned_from_env({ALLOW_UNSIGNED_ENV: value}) is True
+    for value in ("", "0", "false", "no", "off", "maybe"):
+        assert allow_unsigned_from_env({ALLOW_UNSIGNED_ENV: value}) is False
 
 
 def test_tampered_action_binding_is_rejected(tmp_path: Path) -> None:
@@ -320,5 +407,13 @@ def test_sign_decision_without_key_clears_signature() -> None:
     record = {"id": "apr-1", "decision": "allow", "hmac": "stale"}
     signed = sign_decision(record, None)
     assert "hmac" not in signed
-    assert verify_decision_signature(signed, None) is True
+    # Fail closed: unsigned decisions are not accepted without the explicit hatch.
+    assert verify_decision_signature(signed, None) is False
+    assert verify_decision_signature(signed, None, allow_unsigned=True) is True
     assert verify_decision_signature(signed, "key") is False
+    # A signed record cannot be verified without the key, hatch or not.
+    signed_record = sign_decision({"id": "apr-1", "decision": "allow"}, "key")
+    assert verify_decision_signature(signed_record, None) is False
+    assert verify_decision_signature(signed_record, None, allow_unsigned=True) is False
+    assert verify_decision_signature(signed_record, "key") is True
+    assert verify_decision_signature(signed_record, "wrong-key") is False

@@ -129,7 +129,7 @@ pub enum Commands {
         #[arg(long)]
         since: Option<String>,
 
-        /// Enable deep static binary triage with optional capa, FLOSS, and DIE
+        /// Enable deep static binary triage: built-in .NET, APK/DEX, JVM and UPX artifact parsing, plus optional capa, FLOSS, and DIE
         #[arg(long)]
         deep_triage: bool,
 
@@ -334,6 +334,31 @@ pub enum Commands {
         #[arg(long, value_parser = ["critical", "high", "medium", "low"])]
         fail_on: Option<String>,
     },
+    /// Correlate completed scans in history into campaigns sharing IOCs, ATT&CK techniques, rules or findings
+    Campaigns {
+        /// Newest completed scans to correlate (0 = default; capped at 1000)
+        #[arg(long, default_value_t = 200)]
+        limit: u32,
+
+        /// Minimum shared-indicator weight for two scans to be linked (IOC host=3, ATT&CK=2, rule=2, finding=2, file=1; file-only never links)
+        #[arg(long, default_value_t = 2)]
+        min_shared: usize,
+
+        /// Output format
+        #[arg(short, long, default_value = "text", value_parser = ["text", "json"])]
+        format: String,
+    },
+    /// Verify the audit log hash chain
+    Audit {
+        #[command(subcommand)]
+        action: AuditAction,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AuditAction {
+    /// Recompute the audit hash chain; exit 1 when a row does not verify
+    Verify,
 }
 
 #[derive(Subcommand, Debug)]
@@ -354,12 +379,13 @@ pub enum UserAction {
 /// What `scan --format` and `format` in kalascan.toml accept, in any case.
 /// Anything else used to print the text report: `--format jsn` handed a CI
 /// step text where it expected JSON, and exited 0.
-pub const SCAN_FORMATS: [&str; 12] = [
+pub const SCAN_FORMATS: [&str; 18] = [
     "text",
     "json",
     "md",
     "markdown",
     "html",
+    "pdf",
     "sarif",
     "csv",
     "junit",
@@ -367,6 +393,11 @@ pub const SCAN_FORMATS: [&str; 12] = [
     "github",
     "stix",
     "osv",
+    "sigma",
+    "suricata",
+    "kql",
+    "spl",
+    "eql",
 ];
 
 /// Read by `scan` when present in the working directory (or `--config <path>`).
@@ -474,5 +505,57 @@ mod tests {
         let err = Config::load(Some(&path)).unwrap_err().to_string();
         assert!(err.contains("fail_on_rsk"), "{}", err);
         assert!(Config::load(Some(&dir.path().join("missing.toml"))).is_err());
+    }
+
+    #[test]
+    fn campaigns_and_audit_commands_parse_with_defaults_and_validation() {
+        let parse = |args: &[&str]| Cli::try_parse_from([&["kalascan"], args].concat());
+
+        match parse(&["campaigns"]).unwrap().command {
+            Some(Commands::Campaigns {
+                limit,
+                min_shared,
+                format,
+            }) => {
+                assert_eq!(limit, 200);
+                assert_eq!(min_shared, 2);
+                assert_eq!(format, "text");
+            }
+            other => panic!("unexpected command: {:?}", other),
+        }
+        match parse(&[
+            "campaigns",
+            "--limit",
+            "5",
+            "--min-shared",
+            "3",
+            "--format",
+            "json",
+        ])
+        .unwrap()
+        .command
+        {
+            Some(Commands::Campaigns {
+                limit,
+                min_shared,
+                format,
+            }) => {
+                assert_eq!(limit, 5);
+                assert_eq!(min_shared, 3);
+                assert_eq!(format, "json");
+            }
+            other => panic!("unexpected command: {:?}", other),
+        }
+        assert!(matches!(
+            parse(&["audit", "verify"]).unwrap().command,
+            Some(Commands::Audit {
+                action: AuditAction::Verify
+            })
+        ));
+        // A bad format, a non-numeric threshold and a missing audit action fail
+        // at parse time instead of silently falling back.
+        assert!(parse(&["campaigns", "--format", "yaml"]).is_err());
+        assert!(parse(&["campaigns", "--min-shared", "many"]).is_err());
+        assert!(parse(&["audit"]).is_err());
     }
 }

@@ -10,7 +10,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 from conftest import (
+    ALLOW_UNSIGNED_ENV,
+    APPROVAL_KEY_ENV,
     FAKE_SERVER,
+    TEST_APPROVAL_KEY,
     approve,
     audit_events,
     make_policy,
@@ -436,6 +439,177 @@ def test_hmac_key_rejects_a_forged_unsigned_decision(tmp_path: Path) -> None:
     decision = [e for e in audit if e["event"] == "approval_decision"][0]
     assert decision["decision"] == "allow"
     assert any("signature" in attempt for attempt in decision["invalid_attempts"])
+    start = [e for e in audit if e["event"] == "gateway_start"][0]
+    assert start["approval_signing"] == "hmac-sha256"
+    assert key not in (tmp_path / "audit.jsonl").read_text(encoding="utf-8")
+    assert key not in client.stderr_text()
+
+
+def test_run_fails_closed_without_an_approval_key(tmp_path: Path) -> None:
+    client, _call_log = start_gateway(
+        tmp_path, policy_doc=make_policy(), env={APPROVAL_KEY_ENV: ""}
+    )
+    rc = client.close()
+    assert rc == 2
+    stderr = client.stderr_text()
+    assert APPROVAL_KEY_ENV in stderr
+    assert "--allow-unsigned-approvals" in stderr
+    assert "Traceback" not in stderr
+    # The key check runs before the audit log or the upstream server starts.
+    assert not (tmp_path / "audit.jsonl").exists()
+
+
+def test_approval_mode_deny_runs_without_an_approval_key(tmp_path: Path) -> None:
+    # `deny` never accepts an operator decision, so it needs no signing key.
+    policy = make_policy(approval={"mode": "deny", "wait_seconds": 1, "ttl_seconds": 10})
+    client, call_log = start_gateway(
+        tmp_path, policy_doc=policy, env={APPROVAL_KEY_ENV: ""}
+    )
+    try:
+        initialize(client)
+        assert tool_text(call(client, "echo", {"text": "read only"})) == "echo: read only"
+        denied = call(client, "run_command", {"command": "whoami"})
+        assert is_tool_error(denied) is True
+        assert "approval.mode is 'deny'" in tool_text(denied)
+    finally:
+        rc = client.close()
+    assert rc == 0
+    assert "signing key" not in client.stderr_text()
+    assert [entry["tool"] for entry in read_calls(call_log)] == ["echo"]
+
+
+def test_unsigned_escape_hatch_allows_approval_with_a_warning(tmp_path: Path) -> None:
+    policy = make_policy(approval={"wait_seconds": 5, "ttl_seconds": 30})
+    env = {APPROVAL_KEY_ENV: ""}
+    client, call_log = start_gateway(
+        tmp_path, policy_doc=policy, env=env, extra=["--allow-unsigned-approvals"]
+    )
+    try:
+        initialize(client)
+        result: dict[str, Any] = {}
+
+        def run() -> None:
+            result["response"] = call(client, "run_command", {"command": "whoami"}, timeout=15)
+
+        worker = threading.Thread(target=run)
+        worker.start()
+        request = wait_for_request(tmp_path / "approvals")
+        approved = approve(
+            tmp_path,
+            request["id"],
+            answer="y\n",
+            env=env,
+            extra=["--allow-unsigned-approvals"],
+        )
+        assert approved.returncode == 0, approved.stderr
+        assert "warning" in approved.stderr.lower()
+        assert "NOT be signed" in approved.stderr
+        worker.join(timeout=10)
+        assert is_tool_error(result["response"]) is False
+    finally:
+        rc = client.close()
+    assert rc == 0
+    stderr = client.stderr_text()
+    assert "unsigned approvals allowed" in stderr.lower()
+    assert "NOT authenticated" in stderr
+    decision = json.loads(
+        (tmp_path / "approvals" / "consumed" / f"{request['id']}.json").read_text(encoding="utf-8")
+    )
+    assert "hmac" not in decision
+    audit = read_audit(tmp_path)
+    start = [e for e in audit if e["event"] == "gateway_start"][0]
+    assert start["approval_signing"] == "unsigned-allowed"
+    assert [entry["tool"] for entry in read_calls(call_log)] == ["run_command"]
+
+
+def test_run_escape_hatch_can_be_enabled_by_env_var(tmp_path: Path) -> None:
+    env = {APPROVAL_KEY_ENV: "", ALLOW_UNSIGNED_ENV: "1"}
+    client, _call_log = start_gateway(tmp_path, policy_doc=make_policy(), env=env)
+    try:
+        initialize(client)
+        assert tool_text(call(client, "echo", {"text": "dev mode"})) == "echo: dev mode"
+    finally:
+        assert client.close() == 0
+    assert "unsigned approvals allowed" in client.stderr_text().lower()
+    start = [e for e in read_audit(tmp_path) if e["event"] == "gateway_start"][0]
+    assert start["approval_signing"] == "unsigned-allowed"
+
+
+def test_approval_key_is_not_exposed_to_the_upstream_or_written_to_disk(tmp_path: Path) -> None:
+    key = "super-secret-approval-key-for-test"
+    custom_env = "MY_CUSTOM_APPROVAL_KEY"
+    env_log = tmp_path / "upstream-env.json"
+    policy = make_policy(
+        approval={"wait_seconds": 5, "ttl_seconds": 30, "key_env": custom_env}
+    )
+    env = {APPROVAL_KEY_ENV: key, custom_env: key}
+    client, call_log = start_gateway(
+        tmp_path,
+        policy_doc=policy,
+        env=env,
+        extra=["--arg=--env-log", f"--arg={env_log}", "--env", f"LEAKED_COPY={key}"],
+    )
+    approve_result = None
+    try:
+        initialize(client)
+        result: dict[str, Any] = {}
+
+        def run() -> None:
+            result["response"] = call(client, "run_command", {"command": "whoami"}, timeout=15)
+
+        worker = threading.Thread(target=run)
+        worker.start()
+        request = wait_for_request(tmp_path / "approvals")
+        approve_result = approve(
+            tmp_path,
+            request["id"],
+            answer="y\n",
+            env=env,
+            extra=["--key-env", custom_env],
+        )
+        assert approve_result.returncode == 0, approve_result.stderr
+        worker.join(timeout=10)
+        assert is_tool_error(result["response"]) is False
+    finally:
+        assert client.close() == 0
+
+    # The upstream MCP server never inherits the key (neither name, even when
+    # the configured key_env is a custom variable).
+    upstream_env = json.loads(env_log.read_text(encoding="utf-8"))
+    assert APPROVAL_KEY_ENV not in upstream_env
+    assert custom_env not in upstream_env
+    # An explicit config/--env copy of the key is dropped as well.
+    assert "LEAKED_COPY" not in upstream_env
+    assert key not in json.dumps(upstream_env)
+
+    # Nor does the key reach the audit log, approval state files, gateway
+    # stderr or the operator CLI output.
+    assert key not in (tmp_path / "audit.jsonl").read_text(encoding="utf-8")
+    for path in (tmp_path / "approvals").rglob("*.json"):
+        assert key not in path.read_text(encoding="utf-8"), path
+    assert key not in client.stderr_text()
+    assert key not in approve_result.stdout and key not in approve_result.stderr
+    assert [entry["tool"] for entry in read_calls(call_log)] == ["run_command"]
+    assert "dropping upstream environment variable LEAKED_COPY" in client.stderr_text()
+
+
+def test_approval_key_in_upstream_command_arguments_is_refused(tmp_path: Path) -> None:
+    key = "super-secret-approval-key-in-argv"
+    client, _call_log = start_gateway(
+        tmp_path,
+        policy_doc=make_policy(),
+        env={APPROVAL_KEY_ENV: key},
+        extra=[f"--arg={key}"],
+    )
+    rc = client.close()
+    assert rc == 2
+    stderr = client.stderr_text()
+    assert "approval signing key value appears in the upstream server command" in stderr
+    assert key not in stderr
+    assert "Traceback" not in stderr
+    audit = tmp_path / "audit.jsonl"
+    if audit.exists():
+        assert key not in audit.read_text(encoding="utf-8")
 
 
 def test_cancelling_a_call_while_it_waits_for_approval(tmp_path: Path) -> None:

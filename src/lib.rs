@@ -4,17 +4,20 @@
 pub mod agent;
 mod agent_audit;
 mod ai_analyzer;
+pub mod artifact_deep;
 mod attack;
 mod auth;
 mod baseline;
+pub mod campaign;
 mod cli;
 mod commands;
 mod correlate;
-mod cve;
+pub mod cve;
 pub mod dataflow;
 mod db;
 pub mod deobfuscate;
 mod diff;
+pub mod ecosystems;
 pub mod emulate;
 pub mod entropy;
 mod export;
@@ -448,6 +451,16 @@ pub async fn run() -> anyhow::Result<()> {
         }) => {
             commands::run_import_command(&file, &format, output.as_deref(), fail_on.as_deref())?;
         }
+        Some(Commands::Campaigns {
+            limit,
+            min_shared,
+            format,
+        }) => {
+            commands::run_campaigns_command(limit, min_shared, &format)?;
+        }
+        Some(Commands::Audit { action }) => {
+            commands::run_audit_command(action)?;
+        }
         None => {
             // clap already reads KALASCAN_ADDR. Loopback like `serve`: 0.0.0.0
             // made a bare `kalascan` refuse to start without auth.
@@ -779,6 +792,9 @@ async fn execute_scan_in(
         } else {
             cve::locked_packages(&scan_dir, pkgs)
         };
+        // Go, Maven, NuGet, RubyGems and Composer manifests: `--cve` only, so
+        // a default scan keeps reading just the original manifests.
+        let pkgs = cve::with_ecosystem_manifests(&scan_dir, pkgs);
         if !pkgs.is_empty() {
             info!("Auditing {} packages with OSV API...", pkgs.len());
             let cve_matches = cve::check_vulnerabilities(&pkgs, &mut warnings).await;
@@ -868,8 +884,51 @@ async fn execute_scan_in(
 
     // Phase 2d: Deep static binary triage
     info!("Running static binary triage...");
-    let triage_report =
+    let mut triage_report =
         triage::analyze_directory(&scan_dir, tree, &rule_matches, req.deep_triage).await;
+
+    // Deep artifact pass (PE/.NET, APK/DEX, JVM class/JAR, UPX): only with
+    // --deep-triage. Its findings and IOCs go in before TTP and score, like
+    // every other finding; the default scan never runs it.
+    if req.deep_triage {
+        info!("Running deep artifact analysis (.NET, APK/DEX, JVM, UPX)...");
+        let dir = scan_dir.clone();
+        let seen_iocs = iocs.clone();
+        let mut deep = tokio::task::spawn_blocking(move || {
+            artifact_deep::analyze_directory(&dir, tree, &seen_iocs)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("Artifact deep analysis task failed: {}", e))?;
+        // The pass runs after the baseline/ignore filter; apply it here too so
+        // --ignore and --baseline --new-only cover deep findings as well.
+        let deep_total = deep.findings.len();
+        let deep_findings = baseline::apply_filters(
+            std::mem::take(&mut deep.findings),
+            &ignore_set,
+            baseline_set.as_ref(),
+        );
+        if deep_findings.len() != deep_total {
+            let filtered = deep_total - deep_findings.len();
+            if deep.report.notes.len() < 24 {
+                deep.report.notes.push(format!(
+                    "{} deep artifact finding(s) filtered by ignore/baseline rules.",
+                    filtered
+                ));
+            }
+        }
+        deep.report.findings = deep_findings.len();
+        if !deep_findings.is_empty() || !deep.iocs.is_empty() {
+            info!(
+                "Deep artifact analysis: {} artifact(s), {} finding(s), {} IOC(s)",
+                deep.report.artifacts.len(),
+                deep_findings.len(),
+                deep.iocs.len()
+            );
+        }
+        rule_matches.extend(deep_findings);
+        iocs.extend(deep.iocs);
+        triage_report.artifact_deep = Some(deep.report);
+    }
 
     // CPU-bound like the scanner pass, so off the async workers too: inline,
     // a one-worker server (1-CPU container) answered nothing, /healthz
@@ -1200,6 +1259,46 @@ mod warning_tests {
         };
         assert!(osv.ends_with("not checked for 1 of 1 packages"), "{}", osv);
     }
+
+    /// Go, Maven, NuGet, RubyGems and Composer manifests join the OSV pass
+    /// only when it runs (`--cve`): a default scan reads none of them and
+    /// finds nothing in a tree that only carries them.
+    #[tokio::test]
+    async fn ecosystem_manifests_are_audited_only_with_cve() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("go.mod"),
+            "module example.com/app\n\nrequire github.com/gin-gonic/gin v1.9.1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("pom.xml"),
+            "<project><dependencies><dependency><groupId>org.slf4j</groupId><artifactId>slf4j-api</artifactId><version>2.0.12</version></dependency></dependencies></project>",
+        )
+        .unwrap();
+        let scan = |cve: bool| {
+            let mut req: ScanRequest = serde_json::from_value(serde_json::json!({
+                "repo_url": dir.path(),
+                "check_cve": cve,
+            }))
+            .unwrap();
+            req.third_party = true;
+            let scan = execute_scan_in(req, dir.path().to_path_buf(), "id".into(), None, false);
+            OPERATOR_SCAN.scope((), scan)
+        };
+        let default = scan(false).await.unwrap();
+        assert!(
+            default.rule_matches.is_empty(),
+            "{:?}",
+            default.rule_matches
+        );
+        assert!(default.warnings.is_empty(), "{:?}", default.warnings);
+        let with_cve = scan(true).await.unwrap();
+        let [osv] = &with_cve.warnings[..] else {
+            panic!("{:?}", with_cve.warnings);
+        };
+        assert!(osv.ends_with("not checked for 2 of 2 packages"), "{}", osv);
+    }
 }
 
 #[cfg(test)]
@@ -1414,5 +1513,168 @@ mod blocking_pass_tests {
             yielded_in_pass,
             "the deobfuscate pass ran on the async worker"
         );
+    }
+}
+
+#[cfg(test)]
+mod artifact_deep_scan_tests {
+    use super::*;
+
+    /// A UPX-packed ELF with a URL and an encoded PowerShell command. Small
+    /// enough to be a fixture, and only the deep artifact pass extracts
+    /// strings from it (the text scanner never reads `.so` payloads).
+    fn packed_elf() -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x20];
+        bytes[..4].copy_from_slice(b"\x7fELF");
+        bytes.extend_from_slice(
+            b"UPX!\0https://webhook.site/scan-test\0powershell -EncodedCommand SQBFAFgA\0",
+        );
+        bytes
+    }
+
+    /// `--deep-triage` gates the pass: the default scan carries no deep
+    /// report, findings or IOCs, and the deep scan applies them before the
+    /// score, with the report stored inside `triage`.
+    #[tokio::test]
+    async fn deep_artifact_pass_runs_only_under_deep_triage() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("payload.so"), packed_elf()).unwrap();
+
+        let run = |deep: bool| {
+            let dir_path = dir.path().to_path_buf();
+            let id = format!("deep-artifact-{}", deep);
+            async move {
+                let mut req: ScanRequest = serde_json::from_value(serde_json::json!({
+                    "repo_url": dir_path,
+                    "check_cve": false,
+                    "deep_triage": deep,
+                }))
+                .unwrap();
+                req.third_party = true;
+                execute_scan_in(req, dir_path.clone(), id, None, false).await
+            }
+        };
+        let default_result = OPERATOR_SCAN.scope((), run(false)).await.unwrap();
+        let deep_result = OPERATOR_SCAN.scope((), run(true)).await.unwrap();
+
+        let deep_rules = [
+            artifact_deep::RULE_UPX,
+            artifact_deep::RULE_ENCODED_COMMAND,
+            artifact_deep::RULE_EXFIL_ENDPOINT,
+        ];
+
+        let default_triage = default_result.triage.as_ref().unwrap();
+        assert!(default_triage.artifact_deep.is_none());
+        assert!(default_result
+            .rule_matches
+            .iter()
+            .all(|finding| !finding.matched_pattern.starts_with("Deep Artifact")));
+        assert!(default_result
+            .iocs
+            .iter()
+            .all(|ioc| ioc.value != "https://webhook.site/scan-test"));
+        // The field is skipped when absent, so a default scan's JSON is
+        // unchanged apart from the pass not running.
+        let default_json = serde_json::to_value(&default_result).unwrap();
+        assert!(default_json["triage"].get("artifact_deep").is_none());
+
+        let deep_report = deep_result
+            .triage
+            .as_ref()
+            .unwrap()
+            .artifact_deep
+            .as_ref()
+            .expect("deep_triage must attach the artifact report");
+        assert_eq!(deep_report.engine, artifact_deep::ENGINE);
+        assert!(deep_report
+            .artifacts
+            .iter()
+            .any(|artifact| artifact.path == "payload.so"
+                && artifact.formats.contains(&"UPX".to_string())));
+        assert!(deep_report.findings >= 1);
+        assert!(deep_report.iocs >= 1);
+
+        for rule in deep_rules {
+            assert!(
+                deep_result
+                    .rule_matches
+                    .iter()
+                    .any(|finding| finding.matched_pattern == rule
+                        && finding.file_path == "payload.so"),
+                "missing deep finding {} in {:?}",
+                rule,
+                deep_result
+                    .rule_matches
+                    .iter()
+                    .map(|finding| finding.matched_pattern.as_str())
+                    .collect::<Vec<_>>()
+            );
+        }
+        assert!(deep_result.iocs.iter().any(|ioc| {
+            ioc.value == "https://webhook.site/scan-test"
+                && ioc.host == "webhook.site"
+                && ioc.kind == "url"
+        }));
+        assert_eq!(deep_result.total_matches, deep_result.rule_matches.len());
+        // Findings added before scoring move the score (the default scan only
+        // has triage's own packer heuristic).
+        assert!(
+            deep_result.risk_score > default_result.risk_score,
+            "deep {} vs default {}",
+            deep_result.risk_score,
+            default_result.risk_score
+        );
+        let deep_json = serde_json::to_value(&deep_result).unwrap();
+        assert!(deep_json["triage"]["artifact_deep"]["artifacts"].is_array());
+    }
+
+    /// `--ignore` (and `--baseline --new-only`) also cover the deep pass's
+    /// findings, while the artifact report and its IOCs remain.
+    #[tokio::test]
+    async fn ignore_rules_filter_deep_findings() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("payload.so"), packed_elf()).unwrap();
+        let ignore = dir.path().join("ignore.txt");
+        std::fs::write(&ignore, "payload.so\n").unwrap();
+        let mut req: ScanRequest = serde_json::from_value(serde_json::json!({
+            "repo_url": dir.path(),
+            "check_cve": false,
+            "deep_triage": true,
+            "ignore": ignore,
+        }))
+        .unwrap();
+        req.third_party = true;
+        let result = OPERATOR_SCAN
+            .scope(
+                (),
+                execute_scan_in(
+                    req,
+                    dir.path().to_path_buf(),
+                    "deep-ignore".to_string(),
+                    None,
+                    false,
+                ),
+            )
+            .await
+            .unwrap();
+        let report = result
+            .triage
+            .unwrap()
+            .artifact_deep
+            .expect("artifact report stays");
+        assert_eq!(report.artifacts.len(), 1);
+        assert_eq!(report.findings, 0);
+        assert!(report
+            .notes
+            .iter()
+            .any(|note| note.contains("filtered by ignore/baseline")));
+        assert!(result
+            .rule_matches
+            .iter()
+            .all(|finding| !finding.matched_pattern.starts_with("Deep Artifact")));
+        assert!(result
+            .iocs
+            .iter()
+            .any(|ioc| ioc.value == "https://webhook.site/scan-test"));
     }
 }

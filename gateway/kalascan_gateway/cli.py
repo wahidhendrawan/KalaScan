@@ -11,7 +11,13 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from . import __version__
-from .approval import DEFAULT_KEY_ENV, ApprovalError, ApprovalManager
+from .approval import (
+    ALLOW_UNSIGNED_ENV,
+    DEFAULT_KEY_ENV,
+    ApprovalError,
+    ApprovalManager,
+    allow_unsigned_from_env,
+)
 from .audit import AuditError, AuditLog, verify_audit_file
 from .config import (
     ConfigError,
@@ -63,6 +69,12 @@ def _policy_overrides(args: argparse.Namespace) -> dict[str, Any]:
     return overrides
 
 
+def _allow_unsigned(args: argparse.Namespace) -> bool:
+    """The explicit developer escape hatch, from the CLI flag or its env var."""
+
+    return bool(getattr(args, "allow_unsigned_approvals", False)) or allow_unsigned_from_env()
+
+
 def _server_spec(args: argparse.Namespace):
     if args.config and args.command:
         raise ConfigError("--config and --command are mutually exclusive")
@@ -86,6 +98,33 @@ def cmd_run(args: argparse.Namespace) -> int:
     spec = _server_spec(args)
     policy = load_policy(args.preset, args.policy, overrides=_policy_overrides(args))
     state = _state_dir()
+
+    approval_dir = (
+        Path(policy.approval["dir"]).expanduser()
+        if policy.approval["dir"]
+        else state / "approvals"
+    )
+    approval = ApprovalManager(
+        _absolute(approval_dir),
+        ttl_seconds=float(policy.approval["ttl_seconds"]),
+        wait_seconds=float(policy.approval["wait_seconds"]),
+        mode=str(policy.approval["mode"]),
+        key_env=str(policy.approval["key_env"]),
+        allow_unsigned=_allow_unsigned(args),
+    )
+    if policy.approval["mode"] == "wait" and not approval.key and not approval.allow_unsigned:
+        raise GatewayError(
+            f"approval.mode is 'wait' but the approval signing key is not set: export "
+            f"{approval.key_env} in the gateway environment (and use the same value with "
+            f"'kalascan-gateway approve'). For development only, pass "
+            f"--allow-unsigned-approvals or set {ALLOW_UNSIGNED_ENV}=1"
+        )
+    if approval.allow_unsigned and not approval.key:
+        LOG.warning(
+            "unsigned approvals allowed by --allow-unsigned-approvals/%s: decisions are NOT "
+            "authenticated; use only for development or tests",
+            ALLOW_UNSIGNED_ENV,
+        )
 
     audit_enabled = bool(policy.audit["enabled"])
     audit_path = (
@@ -112,18 +151,6 @@ def cmd_run(args: argparse.Namespace) -> int:
         audit = AuditLog(None, enabled=False)
 
     detector = Detector(policy.prompt_injection)
-    approval_dir = (
-        Path(policy.approval["dir"]).expanduser()
-        if policy.approval["dir"]
-        else state / "approvals"
-    )
-    approval = ApprovalManager(
-        _absolute(approval_dir),
-        ttl_seconds=float(policy.approval["ttl_seconds"]),
-        wait_seconds=float(policy.approval["wait_seconds"]),
-        mode=str(policy.approval["mode"]),
-        key_env=str(policy.approval["key_env"]),
-    )
     LOG.info(
         "proxying server %s (preset %s, policy %s); audit %s; approvals %s",
         spec.name,
@@ -168,7 +195,25 @@ def cmd_approvals(args: argparse.Namespace) -> int:
 
 
 def cmd_approve(args: argparse.Namespace) -> int:
-    manager = ApprovalManager(_approval_dir(args), key_env=args.key_env)
+    manager = ApprovalManager(
+        _approval_dir(args),
+        key_env=args.key_env,
+        allow_unsigned=_allow_unsigned(args),
+    )
+    if manager.key is None and not manager.allow_unsigned:
+        print(
+            f"kalascan-gateway: error: approval signing key is not set: export {args.key_env} "
+            "in this shell (the gateway must use the same value), or pass "
+            "--allow-unsigned-approvals for development only",
+            file=sys.stderr,
+        )
+        return 2
+    if manager.allow_unsigned and manager.key is None:
+        print(
+            f"warning: --allow-unsigned-approvals/{ALLOW_UNSIGNED_ENV} is active: this decision "
+            "will NOT be signed and any process on this host can forge one; development use only",
+            file=sys.stderr,
+        )
     try:
         request = manager.load_request(args.request_id)
     except ApprovalError as exc:
@@ -189,12 +234,6 @@ def cmd_approve(args: argparse.Namespace) -> int:
     print(f"  Args:    {json.dumps(request.args_preview, ensure_ascii=False, sort_keys=True)}")
     print(f"  Action:  sha256:{request.action_sha256}")
     print(f"  Expires: {request.expires_at}")
-    if manager.key is None:
-        print(
-            f"  Note:    {args.key_env} is not set; the decision will be unsigned "
-            "(the gateway accepts it only when its own key is unset too).",
-            file=sys.stderr,
-        )
     if args.deny:
         decision = "deny"
         reason = args.reason or "operator denied the action"
@@ -303,6 +342,14 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="SECONDS",
         help="seconds an approval request stays valid (policy: approval.ttl_seconds)",
     )
+    run.add_argument(
+        "--allow-unsigned-approvals",
+        action="store_true",
+        help=(
+            "DEVELOPMENT ONLY: accept approval decisions without an HMAC signature when no "
+            f"approval key is set (or set {ALLOW_UNSIGNED_ENV}=1); prints a warning"
+        ),
+    )
     run.add_argument("-v", "--verbose", action="store_true", help="log details to stderr")
     run.set_defaults(func=cmd_run)
 
@@ -330,6 +377,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     approve.add_argument("--reason", metavar="TEXT", help="operator note recorded with the decision")
     approve.add_argument("--deny", action="store_true", help="record a denial without prompting")
+    approve.add_argument(
+        "--allow-unsigned-approvals",
+        action="store_true",
+        help=(
+            "DEVELOPMENT ONLY: write an unsigned decision when no approval key is set "
+            f"(or set {ALLOW_UNSIGNED_ENV}=1); prints a warning"
+        ),
+    )
     approve.set_defaults(func=cmd_approve)
 
     verify = sub.add_parser("audit-verify", help="verify the hash chain of an audit JSONL file")

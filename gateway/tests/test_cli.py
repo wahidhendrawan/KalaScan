@@ -7,7 +7,13 @@ import sys
 import time
 from pathlib import Path
 
-from conftest import FAKE_SERVER, write_json
+from conftest import (
+    ALLOW_UNSIGNED_ENV,
+    APPROVAL_KEY_ENV,
+    FAKE_SERVER,
+    TEST_APPROVAL_KEY,
+    write_json,
+)
 from mcp_client import run_cli
 
 from kalascan_gateway.approval import ApprovalManager
@@ -22,6 +28,104 @@ def test_version_and_help() -> None:
     assert help_run.returncode == 0
     assert "--approval-dir" in help_run.stdout
     assert "--preset" in help_run.stdout
+    assert "--allow-unsigned-approvals" in help_run.stdout
+    approve_help = run_cli(["approve", "--help"])
+    assert approve_help.returncode == 0
+    assert "--allow-unsigned-approvals" in approve_help.stdout
+
+
+def test_run_refuses_to_start_without_an_approval_key(tmp_path: Path) -> None:
+    audit_path = tmp_path / "audit.jsonl"
+    result = run_cli(
+        [
+            "run",
+            "--preset",
+            "default",
+            "--audit",
+            str(audit_path),
+            "--approval-dir",
+            str(tmp_path / "approvals"),
+            "--command",
+            sys.executable,
+            f"--arg={FAKE_SERVER}",
+        ],
+        env={APPROVAL_KEY_ENV: ""},
+    )
+    assert result.returncode == 2
+    assert APPROVAL_KEY_ENV in result.stderr
+    assert "approval" in result.stderr
+    assert "--allow-unsigned-approvals" in result.stderr
+    assert "Traceback" not in result.stderr
+    # Fails before opening the upstream or the audit log.
+    assert not audit_path.exists()
+
+
+def test_approve_refuses_without_a_key_and_escape_hatch_warns(tmp_path: Path) -> None:
+    approvals = tmp_path / "approvals"
+    manager = ApprovalManager(approvals, ttl_seconds=30)
+
+    def new_request() -> str:
+        request = manager.create_request(
+            server="fake",
+            tool="run_command",
+            arguments={"command": "whoami"},
+            tier="execute",
+            risk="high",
+            reason="tier 'execute' maps to 'approval'",
+            args_preview={"command": "whoami"},
+        )
+        return request.id
+
+    # No key and no hatch: refused before prompting, no decision written.
+    closed_id = new_request()
+    closed = run_cli(
+        ["approve", "--dir", str(approvals), closed_id],
+        input_text="y\n",
+        env={APPROVAL_KEY_ENV: ""},
+    )
+    assert closed.returncode == 2
+    assert "approval signing key is not set" in closed.stderr
+    assert APPROVAL_KEY_ENV in closed.stderr
+    assert "--allow-unsigned-approvals" in closed.stderr
+    assert "Traceback" not in closed.stderr
+    assert not (approvals / "decisions" / f"{closed_id}.json").exists()
+
+    # The CLI flag is an explicit, loud escape hatch.
+    open_id = new_request()
+    opened = run_cli(
+        ["approve", "--dir", str(approvals), open_id, "--allow-unsigned-approvals"],
+        input_text="y\n",
+        env={APPROVAL_KEY_ENV: ""},
+    )
+    assert opened.returncode == 0, opened.stderr
+    assert f"allow {open_id}" in opened.stdout
+    assert "warning" in opened.stderr.lower()
+    assert "NOT be signed" in opened.stderr
+    decision = json.loads((approvals / "decisions" / f"{open_id}.json").read_text(encoding="utf-8"))
+    assert decision["decision"] == "allow"
+    assert "hmac" not in decision
+
+    # The env var does the same and still warns.
+    env_id = new_request()
+    env_open = run_cli(
+        ["approve", "--dir", str(approvals), env_id],
+        input_text="n\n",
+        env={APPROVAL_KEY_ENV: "", ALLOW_UNSIGNED_ENV: "1"},
+    )
+    assert env_open.returncode == 0, env_open.stderr
+    assert f"deny {env_id}" in env_open.stdout
+    assert "warning" in env_open.stderr.lower()
+    decision = json.loads((approvals / "decisions" / f"{env_id}.json").read_text(encoding="utf-8"))
+    assert decision["decision"] == "deny"
+    assert "hmac" not in decision
+
+    # With a key, the decision is signed; the configured test key is not echoed.
+    signed_id = new_request()
+    signed = run_cli(["approve", "--dir", str(approvals), signed_id], input_text="y\n")
+    assert signed.returncode == 0, signed.stderr
+    decision = json.loads((approvals / "decisions" / f"{signed_id}.json").read_text(encoding="utf-8"))
+    assert decision["hmac"].startswith("hmac-sha256=")
+    assert TEST_APPROVAL_KEY not in signed.stdout and TEST_APPROVAL_KEY not in signed.stderr
 
 
 def test_run_argument_errors(tmp_path: Path) -> None:

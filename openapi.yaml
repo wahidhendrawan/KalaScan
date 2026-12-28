@@ -146,6 +146,33 @@ paths:
                   scans:
                     type: array
                     items: { $ref: "#/components/schemas/ScanSummary" }
+  /api/campaigns:
+    get:
+      summary: Correlate completed scans into campaigns sharing indicators
+      description: >-
+        Loads the newest completed scans (at most 1000 whatever `limit` asks),
+        links scans whose shared indicators reach the weight threshold, and
+        returns the resulting clusters. Read access is the same as
+        `/api/history`.
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          description: Newest completed scans to correlate (default 200; 0 means default; capped at 1000)
+          schema: { type: integer, minimum: 0, default: 200 }
+        - name: min_shared
+          in: query
+          required: false
+          description: "Minimum total weight of indicators two scans must share: IOC host=3, ATT&CK=2, rule=2, finding fingerprint=2, file path=1; a shared file path alone never links. Default 2."
+          schema: { type: integer, minimum: 0, default: 2 }
+      responses:
+        "200":
+          description: Campaign report
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CampaignReport" }
+        "400": { description: "Malformed `limit` or `min_shared`" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
   /api/report/{id}/{format}:
     get:
       summary: Export a scan in another format
@@ -154,10 +181,17 @@ paths:
         - name: format
           in: path
           required: true
-          schema: { type: string, enum: [md, html, sarif, csv, junit, github, stix, osv] }
+          description: >-
+            `md`, `html`, `pdf` (PDF report, attachment `report.pdf`),
+            `sarif`, `csv`, `junit`, `github`, `stix`, `osv`, `sigma` (YAML
+            report.yml), `suricata` (report.rules), `kql` (report.kql), `spl`
+            (report.spl) or `eql` (report.eql). The PDF and hunting/SOC
+            formats are also served with a `content-disposition` attachment
+            filename.
+          schema: { type: string, enum: [md, html, pdf, sarif, csv, junit, github, stix, osv, sigma, suricata, kql, spl, eql] }
       responses:
-        "200": { description: Report body }
-        "400": { description: Unknown format }
+        "200": { description: "Report body; the content-type follows the format (`application/pdf` for pdf, `application/yaml` for sigma, `text/plain` for suricata/kql/spl/eql, with an attachment filename)" }
+        "400": { description: "Unknown format; the error names every supported one" }
         "404": { description: Not found }
         "422": { description: "The scan cannot be written as `osv` (not an npm / PyPI package with an exact version, or below the danger level)" }
   /api/sbom:
@@ -201,6 +235,23 @@ paths:
                         target: { type: string, nullable: true }
                         detail: { type: string, nullable: true }
         "403": { description: Admin role required }
+  /api/audit/verify:
+    get:
+      summary: Verify the audit log SHA-256 hash chain (admin only)
+      description: >-
+        Recomputes every audit row's hash from its predecessor and stored
+        columns. A row edited or deleted after being written makes `ok` false
+        and names the first broken row. Deleting the newest tail rows cannot
+        be seen by the chain alone; compare `head_hash` with an anchor stored
+        outside the database. HTTP 200 means verification ran; read `ok`.
+      responses:
+        "200":
+          description: Chain verification result
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuditChainStatus" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
 
 components:
   securitySchemes:
@@ -341,3 +392,69 @@ components:
               value: { type: string }
               host: { type: string }
               files: { type: array, items: { type: string } }
+    SharedIndicator:
+      type: object
+      properties:
+        value: { type: string }
+        scans: { type: integer, description: "Scans in the campaign that carry this indicator" }
+    SharedIndicators:
+      type: object
+      description: Indicators carried by at least two scans of the campaign, bounded to 25 per kind and sorted by scan count then value
+      properties:
+        ioc_hosts:
+          type: array
+          description: Normalized IOC hosts (lowercase domains and public IPs; localhost/private/benign hosts excluded)
+          items: { $ref: "#/components/schemas/SharedIndicator" }
+        techniques:
+          type: array
+          description: ATT&CK technique ids (T1059, T1059.001)
+          items: { $ref: "#/components/schemas/SharedIndicator" }
+        rules:
+          type: array
+          description: Rule ids (the finding name without the value it carries)
+          items: { $ref: "#/components/schemas/SharedIndicator" }
+        fingerprints:
+          type: array
+          description: Stable finding fingerprints (rule, file and matched text, without line number)
+          items: { $ref: "#/components/schemas/SharedIndicator" }
+        files:
+          type: array
+          description: Normalized file paths of findings
+          items: { $ref: "#/components/schemas/SharedIndicator" }
+    Campaign:
+      type: object
+      properties:
+        id: { type: string, description: "campaign- plus 16 hex chars: SHA-256 of the sorted shared indicators; the same evidence always gets the same id", example: campaign-1a2b3c4d5e6f7a8b }
+        scan_count: { type: integer, description: "Scans in the cluster, before scan_ids truncation" }
+        scan_ids:
+          type: array
+          description: Chronological scan ids; the newest 50 at most
+          items: { type: string }
+        scans_truncated: { type: boolean }
+        max_risk_score: { type: integer }
+        risk_level: { type: string, enum: [safe, warning, danger] }
+        first_seen: { type: string }
+        last_seen: { type: string }
+        shared_indicator_count: { type: integer }
+        indicators_truncated: { type: boolean }
+        shared_weight: { type: integer, description: "Sum of the weights of all shared indicators" }
+        shared: { $ref: "#/components/schemas/SharedIndicators" }
+    CampaignReport:
+      type: object
+      properties:
+        scans_considered: { type: integer }
+        min_shared: { type: integer, description: "Effective weight threshold after clamping 0 to 1" }
+        total_campaigns: { type: integer, description: "Campaigns built before truncation to 100" }
+        scans_in_campaigns: { type: integer }
+        truncated: { type: boolean, description: "True when campaigns was cut to 100" }
+        campaigns:
+          type: array
+          items: { $ref: "#/components/schemas/Campaign" }
+    AuditChainStatus:
+      type: object
+      properties:
+        ok: { type: boolean }
+        count: { type: integer, description: "Rows walked: all rows when ok, up to and including the first broken row otherwise" }
+        first_broken_id: { type: integer, nullable: true }
+        reason: { type: string, nullable: true }
+        head_hash: { type: string, nullable: true, description: "Hash of the last verified row; anchor it outside the database to detect deletion of the newest tail rows" }

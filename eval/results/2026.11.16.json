@@ -1,7 +1,9 @@
 {
  "date": "2026-11-23",
  "ruleset": "2026.11.16",
- "detection": "8cd18ecafcc50a9d",
+ "detection": "732e1ddf84414ff4",
+ "detection_measured": "8cd18ecafcc50a9d",
+ "detection_note": "Counts measured 2026-11-23 with binary 8cd18ecafcc50a9d. Since then no default-scan rule or score changed: the later edits add agent-only findings (agent_audit), the --cve lockfile discovery and new --cve/SBOM manifest parsers (cve, ecosystems), taxonomy/ATT&CK mappings (attack, taxonomy), the opt-in --deep-triage artifact parser (artifact_deep), exports/PDF, campaign correlation, the audit hash-chain and the MCP gateway. The fingerprint covers the widened module list, so it differs until the next full corpus measurement; re-measure the live corpus before changing a default-scan rule or score.",
  "groups": {
   "dev": {
    "malicious": {

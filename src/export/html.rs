@@ -117,6 +117,7 @@ pub fn export_html(result: &ScanResult) -> String {
     let emulation_section = html_emulation(result);
     let sandbox_section = html_sandbox(result);
     let ttp_section = html_ttp(result);
+    let dag_section = html_dag(result);
 
     let warnings_section = if result.warnings.is_empty() {
         String::new()
@@ -377,6 +378,9 @@ pub fn export_html(result: &ScanResult) -> String {
       </div>
     </div>
 
+    <!-- Attack Graph -->
+    {dag_section}
+
     <!-- AI Analysis -->
     {ai_section}
 
@@ -436,6 +440,369 @@ pub fn export_html(result: &ScanResult) -> String {
         sandbox_section = sandbox_section,
         ttp_section = ttp_section,
         matches_section = matches_section,
+        dag_section = dag_section,
+    )
+}
+
+// ── Attack graph: deterministic inline SVG (no script, no external asset) ─
+
+const DAG_MAX_FINDINGS: usize = 10;
+const DAG_MAX_ATTACK: usize = 7;
+const DAG_MAX_IOCS: usize = 6;
+const DAG_MAX_NODES: usize = 24;
+const DAG_MAX_EDGES: usize = 64;
+const DAG_WIDTH: usize = 880;
+const DAG_BOX_WIDTH: usize = 204;
+const DAG_BOX_HEIGHT: usize = 36;
+const DAG_TOP: usize = 14;
+const DAG_ROW: usize = 48;
+const DAG_COLUMNS: [usize; 3] = [20, 340, 656];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DagKind {
+    Repo,
+    Finding,
+    Attack,
+    Ioc,
+}
+
+struct DagNode {
+    kind: DagKind,
+    col: usize,
+    row: usize,
+    label: String,
+    sub: String,
+    severity: String,
+    chain: bool,
+}
+
+struct DagAttack {
+    id: String,
+    name: String,
+    tactic: String,
+}
+
+/// Sanitise (controls become spaces), clip and escape a graph label. The
+/// `<title>` tooltip passes a wider limit so it keeps more of the full text.
+fn dag_text(value: &str, max_chars: usize) -> String {
+    let clean: String = value
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if clean.chars().count() <= max_chars {
+        return escape_html(&clean);
+    }
+    let mut clipped: String = clean.chars().take(max_chars.saturating_sub(3)).collect();
+    clipped.push_str("...");
+    escape_html(&clipped)
+}
+
+fn dag_add_attack(
+    attack: &mut Vec<DagAttack>,
+    seen: &mut Vec<String>,
+    total: &mut usize,
+    id: &str,
+    name: &str,
+    tactic: &str,
+) {
+    if seen.iter().any(|existing| existing == id) {
+        return;
+    }
+    seen.push(id.to_string());
+    *total += 1;
+    if attack.len() < DAG_MAX_ATTACK {
+        attack.push(DagAttack {
+            id: id.to_string(),
+            name: name.to_string(),
+            tactic: tactic.to_string(),
+        });
+    }
+}
+
+fn dag_edge(edges: &mut Vec<(usize, usize)>, from: usize, to: usize) {
+    if from == to || edges.len() >= DAG_MAX_EDGES || edges.contains(&(from, to)) {
+        return;
+    }
+    edges.push((from, to));
+}
+
+fn dag_colors(node: &DagNode) -> (&'static str, &'static str) {
+    match node.kind {
+        DagKind::Repo => ("#60a5fa", "#172554"),
+        DagKind::Attack => ("#c084fc", "#2e1065"),
+        DagKind::Ioc => ("#fbbf24", "#451a03"),
+        DagKind::Finding => {
+            let stroke = if node.chain {
+                // Chains are the strongest signal: highlighted over severity.
+                "#fbbf24"
+            } else {
+                match node.severity.as_str() {
+                    "critical" => "#f87171",
+                    "high" => "#fb923c",
+                    "medium" => "#facc15",
+                    _ => "#9ca3af",
+                }
+            };
+            (stroke, "#1f2937")
+        }
+    }
+}
+
+/// The attack graph: repository -> findings/chains -> ATT&CK techniques and
+/// IOCs, as inline SVG. At most 24 nodes, deterministic layout, every label
+/// escaped, no script and nothing loaded from outside the page.
+fn html_dag(result: &ScanResult) -> String {
+    // Chains first, then by severity; stable, so input order breaks ties.
+    let mut findings: Vec<&crate::RuleMatch> = result.rule_matches.iter().collect();
+    findings.sort_by_key(|m| {
+        (
+            u8::from(
+                !m.matched_pattern
+                    .starts_with(crate::correlate::CHAIN_PREFIX),
+            ),
+            severity_sort_key(&m.severity),
+        )
+    });
+    let findings_total = findings.len();
+    let findings_shown = findings.len().min(DAG_MAX_FINDINGS);
+    findings.truncate(findings_shown);
+
+    // ATT&CK techniques: the TTP report first, then whatever the displayed
+    // findings and the deep passes mapped, de-duplicated by technique id.
+    let mut attack: Vec<DagAttack> = Vec::new();
+    let mut seen_attack: Vec<String> = Vec::new();
+    let mut attack_total = 0usize;
+    if let Some(ttp) = &result.ttp {
+        for technique in &ttp.techniques {
+            dag_add_attack(
+                &mut attack,
+                &mut seen_attack,
+                &mut attack_total,
+                &technique.id,
+                &technique.name,
+                &technique.tactic,
+            );
+        }
+    }
+    for finding in &findings {
+        for technique in crate::attack::for_finding(&finding.matched_pattern) {
+            dag_add_attack(
+                &mut attack,
+                &mut seen_attack,
+                &mut attack_total,
+                &technique.id,
+                &technique.name,
+                &technique.tactic,
+            );
+        }
+    }
+    if let Some(report) = &result.triage {
+        for technique in &report.attack_techniques {
+            dag_add_attack(
+                &mut attack,
+                &mut seen_attack,
+                &mut attack_total,
+                &technique.id,
+                &technique.name,
+                &technique.tactic,
+            );
+        }
+    }
+    if let Some(report) = &result.deobfuscation {
+        for technique in &report.attack_techniques {
+            dag_add_attack(
+                &mut attack,
+                &mut seen_attack,
+                &mut attack_total,
+                &technique.id,
+                &technique.name,
+                &technique.tactic,
+            );
+        }
+    }
+    if let Some(report) = &result.emulation {
+        for technique in &report.attack_techniques {
+            dag_add_attack(
+                &mut attack,
+                &mut seen_attack,
+                &mut attack_total,
+                &technique.id,
+                &technique.name,
+                &technique.tactic,
+            );
+        }
+    }
+    if let Some(report) = &result.sandbox {
+        for technique in &report.attack_techniques {
+            dag_add_attack(
+                &mut attack,
+                &mut seen_attack,
+                &mut attack_total,
+                &technique.id,
+                &technique.name,
+                &technique.tactic,
+            );
+        }
+    }
+
+    let ioc_total = result.iocs.len();
+    let iocs_shown = ioc_total.min(DAG_MAX_IOCS);
+    let iocs = &result.iocs[..iocs_shown];
+
+    let attack_base = 1 + findings.len();
+    let ioc_base = attack_base + attack.len();
+    let mut nodes: Vec<DagNode> =
+        Vec::with_capacity(1 + findings.len() + attack.len() + iocs.len());
+    nodes.push(DagNode {
+        kind: DagKind::Repo,
+        col: 0,
+        row: 0,
+        label: result.repo_url.clone(),
+        sub: format!(
+            "risk {}/100 | {}",
+            result.risk_score,
+            risk_score_to_level(result.risk_score)
+        ),
+        severity: String::new(),
+        chain: false,
+    });
+    for (index, finding) in findings.iter().enumerate() {
+        nodes.push(DagNode {
+            kind: DagKind::Finding,
+            col: 1,
+            row: index,
+            label: finding.matched_pattern.clone(),
+            sub: format!(
+                "{} | {}:{}",
+                finding.severity.to_uppercase(),
+                finding.file_path,
+                finding.line_number
+            ),
+            severity: finding.severity.clone(),
+            chain: finding
+                .matched_pattern
+                .starts_with(crate::correlate::CHAIN_PREFIX),
+        });
+    }
+    for (index, technique) in attack.iter().enumerate() {
+        nodes.push(DagNode {
+            kind: DagKind::Attack,
+            col: 2,
+            row: index,
+            label: format!("{} {}", technique.id, technique.name),
+            sub: technique.tactic.clone(),
+            severity: String::new(),
+            chain: false,
+        });
+    }
+    let ioc_row_offset = usize::from(!attack.is_empty() && !iocs.is_empty());
+    for (index, ioc) in iocs.iter().enumerate() {
+        nodes.push(DagNode {
+            kind: DagKind::Ioc,
+            col: 2,
+            row: attack.len() + ioc_row_offset + index,
+            label: ioc.value.clone(),
+            sub: format!("{} | {}", ioc.kind, ioc.host),
+            severity: String::new(),
+            chain: false,
+        });
+    }
+    debug_assert!(nodes.len() <= DAG_MAX_NODES);
+
+    // Edges: repository to every finding, findings to the techniques their
+    // rule maps to and to IOCs named on the matched line, then any unlinked
+    // technique/IOC still hangs off the repository.
+    let mut edges: Vec<(usize, usize)> = Vec::new();
+    for index in 0..findings.len() {
+        dag_edge(&mut edges, 0, 1 + index);
+    }
+    for (index, finding) in findings.iter().enumerate() {
+        let from = 1 + index;
+        for technique in crate::attack::for_finding(&finding.matched_pattern) {
+            if let Some(position) = attack.iter().position(|node| node.id == technique.id) {
+                dag_edge(&mut edges, from, attack_base + position);
+            }
+        }
+        for (ioc_index, ioc) in iocs.iter().enumerate() {
+            if !ioc.value.is_empty() && finding.context.contains(&ioc.value) {
+                dag_edge(&mut edges, from, ioc_base + ioc_index);
+            }
+        }
+    }
+    for index in attack_base..nodes.len() {
+        if !edges.iter().any(|(_, to)| *to == index) {
+            dag_edge(&mut edges, 0, index);
+        }
+    }
+
+    let enrichment_rows = attack.len() + ioc_row_offset + iocs.len();
+    let rows = findings.len().max(enrichment_rows).max(1);
+    let height = DAG_TOP + rows * DAG_ROW + 6;
+
+    let mut svg = String::new();
+    svg.push_str(&format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="100%" role="img" aria-label="Attack graph from repository to findings and chains, then ATT&amp;CK techniques and indicators of compromise">"#,
+        width = DAG_WIDTH,
+        height = height,
+    ));
+    for (from, to) in &edges {
+        let source = &nodes[*from];
+        let target = &nodes[*to];
+        let x1 = DAG_COLUMNS[source.col] + DAG_BOX_WIDTH;
+        let y1 = DAG_TOP + source.row * DAG_ROW + DAG_BOX_HEIGHT / 2;
+        let x2 = DAG_COLUMNS[target.col];
+        let y2 = DAG_TOP + target.row * DAG_ROW + DAG_BOX_HEIGHT / 2;
+        let bend = 46;
+        svg.push_str(&format!(
+            r##"<path d="M {x1} {y1} C {c1} {y1} {c2} {y2} {x2} {y2}" fill="none" stroke="#4b5563" stroke-width="1.2" stroke-linecap="round" opacity="0.9"/>"##,
+            c1 = x1 + bend,
+            c2 = x2.saturating_sub(bend),
+        ));
+    }
+    for (index, node) in nodes.iter().enumerate() {
+        let x = DAG_COLUMNS[node.col];
+        let y = DAG_TOP + node.row * DAG_ROW;
+        let (stroke, fill) = dag_colors(node);
+        let label = dag_text(&node.label, 28);
+        let sub = dag_text(&node.sub, 34);
+        let title = dag_text(&node.label, 200);
+        let kind = match node.kind {
+            DagKind::Repo => "repo",
+            DagKind::Finding => "finding",
+            DagKind::Attack => "attack",
+            DagKind::Ioc => "ioc",
+        };
+        svg.push_str(&format!(
+            r##"<g data-dag="node" data-kind="{kind}" data-index="{index}"><title>{title}</title><rect x="{x}" y="{y}" width="{w}" height="{h}" rx="6" fill="{fill}" stroke="{stroke}" stroke-width="1.5"/><text x="{tx}" y="{ty1}" font-family="ui-sans-serif,system-ui,sans-serif" font-size="11" font-weight="600" fill="#e5e7eb">{label}</text><text x="{tx}" y="{ty2}" font-family="ui-sans-serif,system-ui,sans-serif" font-size="9" fill="#9ca3af">{sub}</text></g>"##,
+            w = DAG_BOX_WIDTH,
+            h = DAG_BOX_HEIGHT,
+            tx = x + 10,
+            ty1 = y + 15,
+            ty2 = y + 28,
+        ));
+    }
+    svg.push_str("</svg>");
+
+    let caption = format!(
+        "Showing {} of {} findings, {} of {} ATT&amp;CK techniques and {} of {} IOCs; the graph is capped at {} nodes.",
+        findings_shown,
+        findings_total,
+        attack.len(),
+        attack_total,
+        iocs_shown,
+        ioc_total,
+        DAG_MAX_NODES
+    );
+    format!(
+        r#"      <div class="mb-6">
+        <h2 class="text-xl font-semibold text-gray-100 mb-3">Attack Graph</h2>
+        <p class="text-sm text-gray-400 mb-3">{caption}</p>
+        <div class="overflow-x-auto bg-gray-900 rounded p-3">
+          {svg}
+        </div>
+      </div>"#,
+        caption = caption,
+        svg = svg,
     )
 }
 
@@ -825,5 +1192,162 @@ fn html_ttp(result: &ScanResult) -> String {
                 },
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod dag_tests {
+    use super::*;
+    use crate::export::tests::sample_result;
+    use crate::iocs::Ioc;
+    use crate::ttp::{TtpReport, TtpTechnique};
+    use crate::RuleMatch;
+
+    fn svg_of(html: &str) -> &str {
+        let start = html.find("<svg ").expect("report has an inline SVG");
+        let end = html[start..].find("</svg>").expect("SVG is closed") + start + "</svg>".len();
+        &html[start..end]
+    }
+
+    #[test]
+    fn html_report_has_an_inline_attack_graph() {
+        let mut r = sample_result();
+        r.iocs = vec![Ioc {
+            kind: "url".into(),
+            value: "https://discord.com/api/webhooks/...".into(),
+            host: "discord.com".into(),
+            files: vec!["src/main.py".into()],
+        }];
+        let html = export_html(&r);
+        let svg = svg_of(&html);
+        assert!(html.contains("Attack Graph"));
+        assert!(svg.starts_with("<svg "));
+        assert!(svg.ends_with("</svg>"));
+        assert!(svg.contains("data-kind=\"repo\""));
+        assert!(svg.contains("data-kind=\"finding\""));
+        assert!(svg.contains("data-kind=\"attack\""));
+        assert!(svg.contains("data-kind=\"ioc\""));
+        assert!(svg.contains("<title>"));
+        // Edges from the repository through findings to ATT&CK and the IOC.
+        assert!(svg.contains("<path "));
+        // No script, no external asset, no event handler, no external CSS.
+        for banned in [
+            "<script",
+            "onload=",
+            "onclick=",
+            "xlink:href",
+            "<image",
+            // Split so this source itself does not read as a CSS import to
+            // `html_report_loads_nothing`, which scans the template source.
+            concat!("@", "import"),
+        ] {
+            assert!(!svg.contains(banned), "SVG contains {banned:?}");
+        }
+        // Deterministic: same scan, same page.
+        assert_eq!(export_html(&r), html);
+    }
+
+    #[test]
+    fn dag_escapes_hostile_labels_and_data() {
+        let mut r = sample_result();
+        r.repo_url = "https://evil.example/<script>alert(1)</script>".into();
+        r.rule_matches[0].matched_pattern = "<svg onload=alert(1)>".into();
+        r.rule_matches[0].context =
+            "requests.post('https://evil.example/\"><script>alert(2)</script>')".into();
+        r.iocs = vec![Ioc {
+            kind: "url".into(),
+            value: "https://evil.example/\"><script>alert(3)</script>".into(),
+            host: "evil.example".into(),
+            files: vec!["</text><script>alert(4)</script>".into()],
+        }];
+        let html = export_html(&r);
+        let svg = svg_of(&html);
+        assert!(
+            !html.contains("<script>"),
+            "a script tag leaked into the page"
+        );
+        assert!(
+            !html.contains("<svg onload"),
+            "an event handler leaked into the page"
+        );
+        assert!(!svg.contains("<script>"));
+        assert!(!html.contains("\"><script"));
+        assert!(
+            svg.contains("&lt;script&gt;"),
+            "hostile IOC was not escaped inside the SVG"
+        );
+        assert!(
+            svg.contains("&lt;svg onload=alert(1)&gt;"),
+            "hostile rule name was not escaped inside the SVG"
+        );
+    }
+
+    #[test]
+    fn dag_is_capped_at_24_nodes() {
+        let mut r = sample_result();
+        r.rule_matches = (0..60)
+            .map(|i| RuleMatch {
+                file_path: format!("src/f{i}.rs"),
+                line_number: i + 1,
+                matched_pattern: format!("Finding {i}"),
+                severity: "high".into(),
+                context: "x".into(),
+            })
+            .collect();
+        r.total_matches = 60;
+        r.iocs = (0..20)
+            .map(|i| Ioc {
+                kind: "url".into(),
+                value: format!("https://evil{i}.example/x"),
+                host: format!("evil{i}.example"),
+                files: vec!["a.js".into()],
+            })
+            .collect();
+        r.ttp = Some(TtpReport {
+            engine: "kalascan-ttp/test".into(),
+            techniques: (0..20)
+                .map(|i| TtpTechnique {
+                    id: format!("T{:04}", 1000 + i),
+                    name: format!("Technique {i}"),
+                    tactic: "Execution".into(),
+                    sources: vec!["rule:x".into()],
+                    observations: 1,
+                    severity: "high".into(),
+                })
+                .collect(),
+            tactics: Vec::new(),
+            coverage_score: 0,
+            notes: Vec::new(),
+        });
+
+        let html = export_html(&r);
+        let svg = svg_of(&html);
+        let nodes = svg.matches("data-dag=\"node\"").count();
+        assert_eq!(nodes, 24, "graph should hold exactly 24 nodes");
+        assert!(nodes <= 24);
+        assert_eq!(svg.matches("data-kind=\"repo\"").count(), 1);
+        assert_eq!(svg.matches("data-kind=\"finding\"").count(), 10);
+        assert_eq!(svg.matches("data-kind=\"attack\"").count(), 7);
+        assert_eq!(svg.matches("data-kind=\"ioc\"").count(), 6);
+        assert!(html.contains("capped at 24 nodes"));
+        // Deterministic layout with a full graph too.
+        assert_eq!(export_html(&r), html);
+    }
+
+    #[test]
+    fn dag_still_renders_for_a_scan_without_findings() {
+        let mut r = sample_result();
+        r.rule_matches.clear();
+        r.total_matches = 0;
+        r.iocs.clear();
+        r.ttp = None;
+        r.triage = None;
+        r.deobfuscation = None;
+        r.emulation = None;
+        r.sandbox = None;
+        let html = export_html(&r);
+        let svg = svg_of(&html);
+        assert_eq!(svg.matches("data-dag=\"node\"").count(), 1);
+        assert!(svg.contains("data-kind=\"repo\""));
     }
 }
