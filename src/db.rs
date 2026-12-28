@@ -1,7 +1,8 @@
 use crate::{ScanRequest, ScanResult};
 use anyhow::{Context, Result};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
 const DB_FILENAME: &str = "kalascan.db";
@@ -31,7 +32,7 @@ pub(crate) fn open_db() -> Result<Connection> {
 }
 
 /// Schema version applied by `migrate`. Bump when adding a migration step.
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 pub fn init_db() -> Result<()> {
     let conn = open_db()?;
@@ -151,10 +152,27 @@ fn migrate(conn: &Connection) -> Result<()> {
         conn.execute_batch("PRAGMA user_version = 6")?;
     }
 
+    if current < 7 {
+        // v7: tamper-evident audit log. Every row commits to the previous
+        // row's hash and to its own stored columns; existing rows are
+        // backfilled once, in id order.
+        for (column, decl) in [("prev_hash", "TEXT"), ("hash", "TEXT")] {
+            if !column_exists(conn, "audit_log", column)? {
+                conn.execute(
+                    &format!("ALTER TABLE audit_log ADD COLUMN {} {}", column, decl),
+                    [],
+                )
+                .with_context(|| format!("Failed to add audit_log.{} column", column))?;
+            }
+        }
+        backfill_audit_chain(conn).context("Failed to backfill audit hash chain")?;
+        conn.execute_batch("PRAGMA user_version = 7")?;
+    }
+
     Ok(())
 }
 
-fn ensure_schema(conn: &Connection) -> Result<()> {
+pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
     conn.execute(
         "CREATE TABLE IF NOT EXISTS scan_history (
             id TEXT PRIMARY KEY,
@@ -200,6 +218,12 @@ fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
 pub fn save_scan(result: &ScanResult) -> Result<bool> {
     let conn = open_db()?;
     ensure_schema(&conn)?;
+    save_scan_on(&conn, result)
+}
+
+/// [`save_scan`] on an already-open connection; used by tests and the
+/// campaign history loader.
+pub(crate) fn save_scan_on(conn: &Connection, result: &ScanResult) -> Result<bool> {
     let ai_json = result
         .ai_analysis
         .as_ref()
@@ -349,91 +373,127 @@ pub fn prune_scans(keep: u32) -> Result<usize> {
     Ok(affected)
 }
 
+/// Columns [`scan_from_row`] expects, in its exact order. Shared by `get_scan`
+/// and the campaign history loader so the two can never drift apart.
+const SCAN_COLUMNS: &str = "id, repo_url, timestamp, total_files, scanned_files, risk_score, total_matches, status, ai_analysis_json, rule_matches_json, triage_json, deobfuscation_json, emulation_json, ttp_json, sandbox_json, duration_ms, iocs_json, score_json, warnings_json";
+
+fn scan_from_row(row: &rusqlite::Row<'_>) -> Result<ScanResult> {
+    let ai_json: Option<String> = row.get(8)?;
+    let rules_json: String = row.get(9)?;
+    let triage_json: Option<String> = row.get(10)?;
+    let deobfuscation_json: Option<String> = row.get(11)?;
+    let emulation_json: Option<String> = row.get(12)?;
+    let ttp_json: Option<String> = row.get(13)?;
+    let sandbox_json: Option<String> = row.get(14)?;
+
+    let ai_analysis = match ai_json {
+        Some(s) if !s.is_empty() => serde_json::from_str(&s).ok(),
+        _ => None,
+    };
+    let rule_matches =
+        serde_json::from_str(&rules_json).context("Failed to deserialize rule_matches from DB")?;
+    let triage = match triage_json {
+        Some(s) if !s.is_empty() => serde_json::from_str(&s).ok(),
+        _ => None,
+    };
+    let deobfuscation = match deobfuscation_json {
+        Some(s) if !s.is_empty() => serde_json::from_str(&s).ok(),
+        _ => None,
+    };
+    let emulation = match emulation_json {
+        Some(s) if !s.is_empty() => serde_json::from_str(&s).ok(),
+        _ => None,
+    };
+    let ttp = match ttp_json {
+        Some(s) if !s.is_empty() => serde_json::from_str(&s).ok(),
+        _ => None,
+    };
+    let sandbox = match sandbox_json {
+        Some(s) if !s.is_empty() => serde_json::from_str(&s).ok(),
+        _ => None,
+    };
+    let duration_ms: Option<i64> = row.get(15)?;
+    let iocs: Vec<crate::iocs::Ioc> = row
+        .get::<_, Option<String>>(16)?
+        .and_then(|j| serde_json::from_str(&j).ok())
+        .unwrap_or_default();
+    let score_breakdown = row
+        .get::<_, Option<String>>(17)?
+        .and_then(|j| serde_json::from_str(&j).ok());
+    let warnings: Vec<String> = row
+        .get::<_, Option<String>>(18)?
+        .and_then(|j| serde_json::from_str(&j).ok())
+        .unwrap_or_default();
+
+    Ok(ScanResult {
+        id: row.get(0)?,
+        repo_url: row.get(1)?,
+        timestamp: row.get(2)?,
+        total_files: row.get::<_, i64>(3)? as usize,
+        scanned_files: row.get::<_, i64>(4)? as usize,
+        risk_score: row.get::<_, i64>(5)? as u8,
+        total_matches: row.get::<_, i64>(6)? as usize,
+        status: row.get(7)?,
+        ai_analysis,
+        rule_matches,
+        triage,
+        deobfuscation,
+        emulation,
+        ttp,
+        sandbox,
+        duration_ms: duration_ms.map(|d| d as u64),
+        iocs,
+        score_breakdown,
+        warnings,
+    })
+}
+
 pub fn get_scan(id: &str) -> Result<Option<ScanResult>> {
     let conn = open_db()?;
     ensure_schema(&conn)?;
+    get_scan_on(&conn, id)
+}
+
+fn get_scan_on(conn: &Connection, id: &str) -> Result<Option<ScanResult>> {
     let mut stmt = conn
-        .prepare(
-            "SELECT id, repo_url, timestamp, total_files, scanned_files, risk_score, total_matches, status, ai_analysis_json, rule_matches_json, triage_json, deobfuscation_json, emulation_json, ttp_json, sandbox_json, duration_ms, iocs_json, score_json, warnings_json
-             FROM scan_history WHERE id = ?1",
-        )
+        .prepare(&format!(
+            "SELECT {} FROM scan_history WHERE id = ?1",
+            SCAN_COLUMNS
+        ))
         .context("Failed to prepare get_scan statement")?;
 
     let mut rows = stmt.query(rusqlite::params![id])?;
-
     match rows.next()? {
-        Some(row) => {
-            let ai_json: Option<String> = row.get(8)?;
-            let rules_json: String = row.get(9)?;
-            let triage_json: Option<String> = row.get(10)?;
-            let deobfuscation_json: Option<String> = row.get(11)?;
-            let emulation_json: Option<String> = row.get(12)?;
-            let ttp_json: Option<String> = row.get(13)?;
-            let sandbox_json: Option<String> = row.get(14)?;
-
-            let ai_analysis = match ai_json {
-                Some(s) if !s.is_empty() => serde_json::from_str(&s).ok(),
-                _ => None,
-            };
-            let rule_matches = serde_json::from_str(&rules_json)
-                .context("Failed to deserialize rule_matches from DB")?;
-            let triage = match triage_json {
-                Some(s) if !s.is_empty() => serde_json::from_str(&s).ok(),
-                _ => None,
-            };
-            let deobfuscation = match deobfuscation_json {
-                Some(s) if !s.is_empty() => serde_json::from_str(&s).ok(),
-                _ => None,
-            };
-            let emulation = match emulation_json {
-                Some(s) if !s.is_empty() => serde_json::from_str(&s).ok(),
-                _ => None,
-            };
-            let ttp = match ttp_json {
-                Some(s) if !s.is_empty() => serde_json::from_str(&s).ok(),
-                _ => None,
-            };
-            let sandbox = match sandbox_json {
-                Some(s) if !s.is_empty() => serde_json::from_str(&s).ok(),
-                _ => None,
-            };
-            let duration_ms: Option<i64> = row.get(15)?;
-            let iocs: Vec<crate::iocs::Ioc> = row
-                .get::<_, Option<String>>(16)?
-                .and_then(|j| serde_json::from_str(&j).ok())
-                .unwrap_or_default();
-            let score_breakdown = row
-                .get::<_, Option<String>>(17)?
-                .and_then(|j| serde_json::from_str(&j).ok());
-            let warnings: Vec<String> = row
-                .get::<_, Option<String>>(18)?
-                .and_then(|j| serde_json::from_str(&j).ok())
-                .unwrap_or_default();
-
-            Ok(Some(ScanResult {
-                id: row.get(0)?,
-                repo_url: row.get(1)?,
-                timestamp: row.get(2)?,
-                total_files: row.get::<_, i64>(3)? as usize,
-                scanned_files: row.get::<_, i64>(4)? as usize,
-                risk_score: row.get::<_, i64>(5)? as u8,
-                total_matches: row.get::<_, i64>(6)? as usize,
-                status: row.get(7)?,
-                ai_analysis,
-                rule_matches,
-                triage,
-                deobfuscation,
-                emulation,
-                ttp,
-                sandbox,
-                duration_ms: duration_ms.map(|d| d as u64),
-                iocs,
-                score_breakdown,
-                warnings,
-            }))
-        }
+        Some(row) => Ok(Some(scan_from_row(row)?)),
         None => Ok(None),
     }
+}
+
+/// Load the newest `limit` completed scans with every JSON column parsed, for
+/// cross-scan correlation. Queued, running and failed scans are skipped: only
+/// a completed result is evidence a campaign can be built from.
+pub fn load_finished_scans(limit: u32) -> Result<Vec<ScanResult>> {
+    let conn = open_db()?;
+    ensure_schema(&conn)?;
+    load_finished_scans_on(&conn, limit)
+}
+
+pub(crate) fn load_finished_scans_on(conn: &Connection, limit: u32) -> Result<Vec<ScanResult>> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {} FROM scan_history
+             WHERE status = 'completed'
+             ORDER BY timestamp DESC, id DESC
+             LIMIT ?1",
+            SCAN_COLUMNS
+        ))
+        .context("Failed to prepare load_finished_scans statement")?;
+    let mut rows = stmt.query(rusqlite::params![limit])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(scan_from_row(row).context("Failed to read completed scan from DB")?);
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -507,22 +567,290 @@ pub struct AuditEntry {
     pub detail: Option<String>,
 }
 
+/// Previous-hash value committed to by the first row of the audit chain.
+pub const AUDIT_GENESIS_HASH: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Result of walking `audit_log` and recomputing its SHA-256 hash chain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditChainStatus {
+    pub ok: bool,
+    /// Rows walked: every row when `ok`, otherwise up to and including the
+    /// first broken row.
+    pub count: usize,
+    /// Id of the first row whose `prev_hash` or payload/hash does not verify.
+    pub first_broken_id: Option<i64>,
+    /// Why that row failed, for operators; `None` when `ok`.
+    pub reason: Option<String>,
+    /// Hash of the last verified row (the chain head when `ok`). Store it
+    /// outside the database if deletion of the newest rows must be detectable;
+    /// a plain chain cannot see its own tail being removed.
+    pub head_hash: Option<String>,
+}
+
+impl AuditChainStatus {
+    /// One-line summary for logs and CLI output.
+    pub fn summary(&self) -> String {
+        if self.ok {
+            format!("audit chain OK: {} rows verified", self.count)
+        } else {
+            format!(
+                "audit chain BROKEN at row {}: {} ({} rows walked)",
+                self.first_broken_id
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| "?".to_string()),
+                self.reason.as_deref().unwrap_or("unknown reason"),
+                self.count
+            )
+        }
+    }
+}
+
+/// What an audit row's hash commits to: its stored columns (detail already
+/// truncated by [`audit_insert`]) as a JSON array, so field boundaries and
+/// escaping are unambiguous.
+fn audit_payload(
+    timestamp: &str,
+    actor: &str,
+    action: &str,
+    target: Option<&str>,
+    detail: Option<&str>,
+) -> String {
+    serde_json::to_string(&(timestamp, actor, action, target, detail))
+        .expect("serializing audit columns to JSON cannot fail")
+}
+
+/// SHA-256 over `prev_hash`, a separator, and the canonical payload.
+fn audit_chain_hash(prev_hash: &str, payload: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(prev_hash.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(payload.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// Compute `prev_hash`/`hash` for every existing audit row, in id order.
+///
+/// v7 is the first version with chain columns, so this runs once against rows
+/// written by older binaries. Recomputing from the current head each time also
+/// makes an interrupted migration safe to retry. The old columns are only
+/// read, never rewritten.
+type AuditBackfillRow = (i64, String, String, String, Option<String>, Option<String>);
+
+fn backfill_audit_chain(conn: &Connection) -> Result<()> {
+    let rows: Vec<AuditBackfillRow> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, timestamp, actor, action, target, detail
+                 FROM audit_log ORDER BY id ASC",
+            )
+            .context("Failed to prepare audit backfill statement")?;
+        let mapped = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })
+            .context("Failed to query audit rows for backfill")?;
+        let mut rows = Vec::new();
+        for row in mapped {
+            rows.push(row.context("Failed to read audit row for backfill")?);
+        }
+        rows
+    };
+
+    let tx = conn
+        .unchecked_transaction()
+        .context("Failed to start audit backfill transaction")?;
+    let mut prev_hash = AUDIT_GENESIS_HASH.to_string();
+    for (id, timestamp, actor, action, target, detail) in rows {
+        let payload = audit_payload(
+            &timestamp,
+            &actor,
+            &action,
+            target.as_deref(),
+            detail.as_deref(),
+        );
+        let hash = audit_chain_hash(&prev_hash, &payload);
+        tx.execute(
+            "UPDATE audit_log SET prev_hash = ?1, hash = ?2 WHERE id = ?3",
+            rusqlite::params![prev_hash, hash, id],
+        )
+        .with_context(|| format!("Failed to backfill audit row {}", id))?;
+        prev_hash = hash;
+    }
+    tx.commit().context("Failed to commit audit backfill")?;
+    Ok(())
+}
+
 pub fn audit_insert(
     actor: &str,
     action: &str,
     target: Option<&str>,
     detail: Option<&str>,
 ) -> Result<()> {
-    // A denied request logs its path, up to the HTTP parser's 64 KB.
-    let detail = detail.map(|d| d.chars().take(512).collect::<String>());
     let conn = ready_conn()?;
-    conn.execute(
-        "INSERT INTO audit_log (timestamp, actor, action, target, detail)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        rusqlite::params![crate::now_rfc3339(), actor, action, target, detail],
+    audit_insert_on(&conn, actor, action, target, detail)
+}
+
+fn audit_insert_on(
+    conn: &Connection,
+    actor: &str,
+    action: &str,
+    target: Option<&str>,
+    detail: Option<&str>,
+) -> Result<()> {
+    audit_insert_at(conn, &crate::now_rfc3339(), actor, action, target, detail)
+}
+
+fn audit_insert_at(
+    conn: &Connection,
+    timestamp: &str,
+    actor: &str,
+    action: &str,
+    target: Option<&str>,
+    detail: Option<&str>,
+) -> Result<()> {
+    // A denied request logs its path, up to the HTTP parser's 64 KB. The hash
+    // commits to what is stored, so truncation happens before hashing.
+    let detail = detail.map(|d| d.chars().take(512).collect::<String>());
+
+    // BEGIN IMMEDIATE takes the write lock before the previous hash is read:
+    // two concurrent audit writes then cannot both build on the same head and
+    // fork the chain. The transaction rolls back on early return.
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+        .context("Failed to start audit chain transaction")?;
+    let prev_hash: Option<String> = tx
+        .query_row(
+            "SELECT hash FROM audit_log ORDER BY id DESC LIMIT 1",
+            [],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .context("Failed to read audit chain head")?
+        .flatten();
+    let prev_hash = prev_hash.unwrap_or_else(|| AUDIT_GENESIS_HASH.to_string());
+    let payload = audit_payload(timestamp, actor, action, target, detail.as_deref());
+    let hash = audit_chain_hash(&prev_hash, &payload);
+    tx.execute(
+        "INSERT INTO audit_log (timestamp, actor, action, target, detail, prev_hash, hash)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        rusqlite::params![timestamp, actor, action, target, detail, prev_hash, hash],
     )
     .context("Failed to write audit log")?;
+    tx.commit().context("Failed to commit audit log")?;
     Ok(())
+}
+
+/// Walk the audit log in id order and recompute every hash.
+///
+/// Detects edited or deleted rows (except deleting the newest tail, which
+/// needs [`AuditChainStatus::head_hash`] anchored elsewhere) and rows written
+/// without going through [`audit_insert`].
+pub fn verify_audit_chain() -> Result<AuditChainStatus> {
+    verify_audit_chain_on(&ready_conn()?)
+}
+
+fn audit_broken(
+    count: usize,
+    id: i64,
+    reason: String,
+    head_hash: Option<String>,
+) -> AuditChainStatus {
+    AuditChainStatus {
+        ok: false,
+        count,
+        first_broken_id: Some(id),
+        reason: Some(reason),
+        head_hash,
+    }
+}
+
+fn verify_audit_chain_on(conn: &Connection) -> Result<AuditChainStatus> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, timestamp, actor, action, target, detail, prev_hash, hash
+             FROM audit_log ORDER BY id ASC",
+        )
+        .context("Failed to prepare audit verification statement")?;
+    let mut rows = stmt
+        .query([])
+        .context("Failed to query audit log for verification")?;
+    let mut count = 0usize;
+    let mut expected_prev = AUDIT_GENESIS_HASH.to_string();
+    let mut head_hash: Option<String> = None;
+    while let Some(row) = rows.next().context("Failed to read audit row")? {
+        count += 1;
+        let id: i64 = row.get(0)?;
+        let timestamp: String = row.get(1)?;
+        let actor: String = row.get(2)?;
+        let action: String = row.get(3)?;
+        let target: Option<String> = row.get(4)?;
+        let detail: Option<String> = row.get(5)?;
+        let stored_prev: Option<String> = row.get(6)?;
+        let stored_hash: Option<String> = row.get(7)?;
+
+        match stored_prev.as_deref() {
+            None => {
+                return Ok(audit_broken(
+                    count,
+                    id,
+                    "prev_hash is missing (row was not written through audit_insert)".to_string(),
+                    head_hash,
+                ));
+            }
+            Some(prev) if prev != expected_prev => {
+                return Ok(audit_broken(
+                    count,
+                    id,
+                    format!(
+                        "prev_hash mismatch: expected {}, found {}",
+                        expected_prev, prev
+                    ),
+                    head_hash,
+                ));
+            }
+            Some(_) => {}
+        }
+        let Some(stored_hash) = stored_hash else {
+            return Ok(audit_broken(
+                count,
+                id,
+                "hash is missing (row was not written through audit_insert)".to_string(),
+                head_hash,
+            ));
+        };
+        let payload = audit_payload(
+            &timestamp,
+            &actor,
+            &action,
+            target.as_deref(),
+            detail.as_deref(),
+        );
+        let computed = audit_chain_hash(&expected_prev, &payload);
+        if computed != stored_hash {
+            return Ok(audit_broken(
+                count,
+                id,
+                "hash mismatch: row payload or hash was modified".to_string(),
+                head_hash,
+            ));
+        }
+        expected_prev = computed;
+        head_hash = Some(expected_prev.clone());
+    }
+    Ok(AuditChainStatus {
+        ok: true,
+        count,
+        first_broken_id: None,
+        reason: None,
+        head_hash,
+    })
 }
 
 /// The newest `limit` actions plus the newest `limit` denied requests.
@@ -613,11 +941,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         ensure_schema(&conn).unwrap();
         let insert = |actor: &str, action: &str| {
-            conn.execute(
-                "INSERT INTO audit_log (timestamp, actor, action) VALUES ('t', ?1, ?2)",
-                [actor, action],
-            )
-            .unwrap();
+            audit_insert_at(&conn, "t", actor, action, None, None).unwrap();
         };
         insert("dummy-op", "scan.delete");
         for _ in 0..250 {
@@ -661,5 +985,346 @@ mod tests {
             )
             .unwrap();
         assert_eq!(audit, 1);
+        // v7 additions
+        assert!(column_exists(&conn, "audit_log", "prev_hash").unwrap());
+        assert!(column_exists(&conn, "audit_log", "hash").unwrap());
+        let empty = verify_audit_chain_on(&conn).unwrap();
+        assert!(empty.ok);
+        assert_eq!(empty.count, 0);
+    }
+
+    #[test]
+    fn migrates_legacy_audit_rows_into_a_valid_hash_chain() {
+        let conn = Connection::open_in_memory().unwrap();
+        // v6 audit_log: no hash chain yet, with rows already written by the
+        // old binary (and therefore no hashes to preserve).
+        conn.execute_batch(
+            "CREATE TABLE audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                action TEXT NOT NULL,
+                target TEXT,
+                detail TEXT
+            );
+            INSERT INTO audit_log (timestamp, actor, action, target, detail) VALUES
+                ('2025-01-01T00:00:00Z', 'alice', 'user.add', 'bob', NULL),
+                ('2025-01-01T00:00:01Z', 'bob', 'scan.create', 'repo', 'detail'),
+                ('2025-01-01T00:00:02Z', 'bob', 'auth.denied', NULL, 'path');
+            PRAGMA user_version = 6;",
+        )
+        .unwrap();
+        assert!(!column_exists(&conn, "audit_log", "prev_hash").unwrap());
+        assert!(!column_exists(&conn, "audit_log", "hash").unwrap());
+
+        ensure_schema(&conn).unwrap();
+
+        assert!(column_exists(&conn, "audit_log", "prev_hash").unwrap());
+        assert!(column_exists(&conn, "audit_log", "hash").unwrap());
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+
+        let status = verify_audit_chain_on(&conn).unwrap();
+        assert!(status.ok, "{}", status.summary());
+        assert_eq!(status.count, 3);
+        assert_eq!(status.first_broken_id, None);
+        assert!(status.head_hash.is_some());
+
+        // Old columns are untouched and the existing API still serves them.
+        let entries = audit_list_from(&conn, 10).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].action, "auth.denied");
+        assert_eq!(entries[1].detail.as_deref(), Some("detail"));
+
+        // Rows link by id: each prev_hash is the previous row's hash, and the
+        // first row starts at the genesis anchor.
+        let mut stmt = conn
+            .prepare("SELECT prev_hash, hash FROM audit_log ORDER BY id ASC")
+            .unwrap();
+        let rows: Vec<(Option<String>, Option<String>)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        assert_eq!(rows[0].0.as_deref(), Some(AUDIT_GENESIS_HASH));
+        assert_eq!(rows[1].0, rows[0].1);
+        assert_eq!(rows[2].0, rows[1].1);
+        assert_eq!(status.head_hash, rows[2].1);
+        for (_, hash) in &rows {
+            assert_eq!(hash.as_deref().map(str::len), Some(64));
+        }
+
+        // Re-running the schema setup is a no-op and does not rewrite hashes.
+        ensure_schema(&conn).unwrap();
+        assert_eq!(verify_audit_chain_on(&conn).unwrap(), status);
+    }
+
+    fn chained_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        ensure_schema(&conn).unwrap();
+        let rows = [
+            (
+                "2026-01-01T00:00:00Z",
+                "alice",
+                "user.add",
+                Some("bob"),
+                None,
+            ),
+            (
+                "2026-01-02T00:00:00Z",
+                "bob",
+                "scan.create",
+                Some("repo"),
+                Some("detail"),
+            ),
+            (
+                "2026-01-03T00:00:00Z",
+                "carol",
+                "scan.delete",
+                Some("repo"),
+                Some("why"),
+            ),
+        ];
+        for (timestamp, actor, action, target, detail) in rows {
+            audit_insert_at(&conn, timestamp, actor, action, target, detail).unwrap();
+        }
+        conn
+    }
+
+    #[test]
+    fn audit_hash_commits_to_previous_hash_and_stored_columns() {
+        let conn = chained_db();
+        let (timestamp, actor, action, target, detail, prev, hash): (
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+            String,
+        ) = conn
+            .query_row(
+                "SELECT timestamp, actor, action, target, detail, prev_hash, hash
+                 FROM audit_log WHERE id = 2",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .unwrap();
+        let payload = audit_payload(
+            &timestamp,
+            &actor,
+            &action,
+            target.as_deref(),
+            detail.as_deref(),
+        );
+        assert_eq!(hash, audit_chain_hash(&prev, &payload));
+        // The previous hash is part of the input, not just the payload.
+        assert_ne!(
+            hash,
+            audit_chain_hash(AUDIT_GENESIS_HASH, &payload),
+            "hash must depend on prev_hash"
+        );
+        // Changing any committed column changes the payload, hence the hash.
+        let edited = audit_payload(
+            &timestamp,
+            "mallory",
+            &action,
+            target.as_deref(),
+            detail.as_deref(),
+        );
+        assert_ne!(payload, edited);
+        assert_ne!(hash, audit_chain_hash(&prev, &edited));
+    }
+
+    #[test]
+    fn audit_chain_detects_modified_payloads() {
+        let conn = chained_db();
+        let status = verify_audit_chain_on(&conn).unwrap();
+        assert!(status.ok, "{}", status.summary());
+        assert_eq!(status.count, 3);
+        assert_eq!(status.first_broken_id, None);
+        assert_eq!(status.reason, None);
+        let head: String = conn
+            .query_row(
+                "SELECT hash FROM audit_log ORDER BY id DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(status.head_hash.as_deref(), Some(head.as_str()));
+
+        // Editing a middle row's actor breaks the chain at that row.
+        conn.execute("UPDATE audit_log SET actor = 'mallory' WHERE id = 2", [])
+            .unwrap();
+        let status = verify_audit_chain_on(&conn).unwrap();
+        assert!(!status.ok);
+        assert_eq!(status.count, 2);
+        assert_eq!(status.first_broken_id, Some(2));
+        assert!(
+            status.reason.as_deref().unwrap().contains("hash mismatch"),
+            "{:?}",
+            status
+        );
+        assert!(status.summary().contains("BROKEN at row 2"));
+        // The head reported on failure is the last hash verified before the break.
+        let first_hash: String = conn
+            .query_row("SELECT hash FROM audit_log WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(status.head_hash.as_deref(), Some(first_hash.as_str()));
+
+        // Rewriting the stored hash of the newest row is also detected.
+        let conn = chained_db();
+        conn.execute("UPDATE audit_log SET hash = 'deadbeef' WHERE id = 3", [])
+            .unwrap();
+        let status = verify_audit_chain_on(&conn).unwrap();
+        assert!(!status.ok);
+        assert_eq!(status.first_broken_id, Some(3));
+        assert!(status.reason.unwrap().contains("hash mismatch"));
+
+        // Editing the first row is detected without needing a predecessor.
+        let conn = chained_db();
+        conn.execute(
+            "UPDATE audit_log SET timestamp = '1999-01-01T00:00:00Z' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        let status = verify_audit_chain_on(&conn).unwrap();
+        assert!(!status.ok);
+        assert_eq!(status.count, 1);
+        assert_eq!(status.first_broken_id, Some(1));
+        assert!(status.reason.unwrap().contains("hash mismatch"));
+    }
+
+    #[test]
+    fn audit_chain_detects_deleted_and_relinked_rows() {
+        // Deleting a middle row: the next row's prev_hash no longer matches.
+        let conn = chained_db();
+        conn.execute("DELETE FROM audit_log WHERE id = 2", [])
+            .unwrap();
+        let status = verify_audit_chain_on(&conn).unwrap();
+        assert!(!status.ok);
+        assert_eq!(status.count, 2);
+        assert_eq!(status.first_broken_id, Some(3));
+        let reason = status.reason.unwrap();
+        assert!(reason.contains("prev_hash mismatch"), "{}", reason);
+
+        // Deleting the first row: the new first row no longer starts at genesis.
+        let conn = chained_db();
+        conn.execute("DELETE FROM audit_log WHERE id = 1", [])
+            .unwrap();
+        let status = verify_audit_chain_on(&conn).unwrap();
+        assert!(!status.ok);
+        assert_eq!(status.count, 1);
+        assert_eq!(status.first_broken_id, Some(2));
+        assert!(status.reason.unwrap().contains("prev_hash mismatch"));
+
+        // Relinking a row to the wrong predecessor.
+        let conn = chained_db();
+        conn.execute(
+            "UPDATE audit_log SET prev_hash = ?1 WHERE id = 3",
+            rusqlite::params![AUDIT_GENESIS_HASH],
+        )
+        .unwrap();
+        let status = verify_audit_chain_on(&conn).unwrap();
+        assert!(!status.ok);
+        assert_eq!(status.first_broken_id, Some(3));
+        assert!(status.reason.unwrap().contains("prev_hash mismatch"));
+    }
+
+    #[test]
+    fn audit_chain_flags_rows_written_outside_audit_insert() {
+        let conn = Connection::open_in_memory().unwrap();
+        ensure_schema(&conn).unwrap();
+        let empty = verify_audit_chain_on(&conn).unwrap();
+        assert!(empty.ok);
+        assert_eq!(empty.count, 0);
+        assert_eq!(empty.head_hash, None);
+
+        conn.execute(
+            "INSERT INTO audit_log (timestamp, actor, action) VALUES ('t', 'raw', 'manual')",
+            [],
+        )
+        .unwrap();
+        let status = verify_audit_chain_on(&conn).unwrap();
+        assert!(!status.ok);
+        assert_eq!(status.count, 1);
+        assert_eq!(status.first_broken_id, Some(1));
+        assert!(status.reason.unwrap().contains("prev_hash is missing"));
+    }
+
+    #[test]
+    fn audit_detail_is_truncated_before_hashing_and_still_verifies() {
+        let conn = Connection::open_in_memory().unwrap();
+        ensure_schema(&conn).unwrap();
+        let long = "x".repeat(2000);
+        audit_insert_at(
+            &conn,
+            "2026-01-01T00:00:00Z",
+            "actor",
+            "action",
+            None,
+            Some(&long),
+        )
+        .unwrap();
+        let stored: String = conn
+            .query_row("SELECT detail FROM audit_log WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(stored.chars().count(), 512);
+        let status = verify_audit_chain_on(&conn).unwrap();
+        assert!(status.ok, "{}", status.summary());
+        assert_eq!(status.count, 1);
+    }
+
+    #[test]
+    fn concurrent_audit_inserts_build_one_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+            ensure_schema(&conn).unwrap();
+        }
+        let mut handles = Vec::new();
+        for worker in 0..4u32 {
+            let path = path.clone();
+            handles.push(std::thread::spawn(move || {
+                let conn = Connection::open(&path).unwrap();
+                conn.execute_batch("PRAGMA busy_timeout=5000;").unwrap();
+                for index in 0..8u32 {
+                    audit_insert_at(
+                        &conn,
+                        &format!("2026-01-01T00:00:{:02}Z", index),
+                        &format!("worker-{}", worker),
+                        "scan.create",
+                        Some("target"),
+                        Some(&format!("event-{}-{}", worker, index)),
+                    )
+                    .unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let conn = Connection::open(&path).unwrap();
+        let status = verify_audit_chain_on(&conn).unwrap();
+        assert!(status.ok, "{}", status.summary());
+        assert_eq!(status.count, 32);
     }
 }

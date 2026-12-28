@@ -1959,7 +1959,12 @@ mod tests {
 
     /// A ruleset version ships with its measurement: the CI `ruleset` job
     /// asks for a new version when the rules or the score change, and this
-    /// asks for the run that measured it (eval/README.md).
+    /// asks for the run that measured it (eval/README.md). Since the
+    /// fingerprint is enforced, the record must also name the binary that is
+    /// being built: a change that moves no default-scan verdict is recorded
+    /// with `detection_measured` (the fingerprint the run used) and a
+    /// `detection_note`, and the CI `build` job compares the release binary
+    /// with the same field.
     #[test]
     fn ruleset_version_is_measured() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1977,6 +1982,31 @@ mod tests {
             "no holdout in {}",
             path.display()
         );
+        let current = env!("KALASCAN_DETECTION");
+        let recorded = doc["detection"].as_str().unwrap_or("");
+        assert_eq!(
+            recorded, current,
+            "{} names detection {} but this binary is {}: bump RULESET_VERSION and measure the corpus, \
+             or record detection_measured + detection_note for a change that moves no default-scan verdict",
+            path.display(),
+            if recorded.is_empty() { "(missing)" } else { recorded },
+            current
+        );
+        if let Some(measured) = doc.get("detection_measured").and_then(|v| v.as_str()) {
+            assert_ne!(
+                measured, recorded,
+                "detection_measured is the earlier fingerprint; omit it once the record is re-measured"
+            );
+            assert!(
+                measured.len() == 16 && measured.chars().all(|c| c.is_ascii_hexdigit()),
+                "detection_measured must be a 16-digit hex fingerprint, got {measured:?}"
+            );
+            let note = doc["detection_note"].as_str().unwrap_or("");
+            assert!(
+                !note.trim().is_empty(),
+                "a fingerprint that differs from the measured one needs a detection_note"
+            );
+        }
     }
 
     #[test]

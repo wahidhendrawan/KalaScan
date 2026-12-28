@@ -14,6 +14,12 @@ from typing import Any, Callable, Iterable
 
 GATEWAY_ROOT = Path(__file__).resolve().parents[1]
 FAKE_SERVER = Path(__file__).resolve().parent / "fake_mcp_server.py"
+APPROVAL_KEY_ENV = "KALASCAN_GATEWAY_APPROVAL_KEY"
+ALLOW_UNSIGNED_ENV = "KALASCAN_GATEWAY_ALLOW_UNSIGNED_APPROVALS"
+# Every gateway/approve subprocess in the tests shares this test-only key; the
+# approval flow is fail-closed, so tests that expect normal approvals need a
+# key. A test that checks the no-key failure passes {"...": ""} as `env`.
+TEST_APPROVAL_KEY = "gateway-test-approval-key-not-a-real-secret"
 
 
 def gateway_env(extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -21,6 +27,8 @@ def gateway_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     existing = env.get("PYTHONPATH")
     env["PYTHONPATH"] = str(GATEWAY_ROOT) + (os.pathsep + existing if existing else "")
     env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+    env[APPROVAL_KEY_ENV] = TEST_APPROVAL_KEY
+    env.pop(ALLOW_UNSIGNED_ENV, None)
     for key, value in (extra or {}).items():
         env[key] = str(value)
     return env

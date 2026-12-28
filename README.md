@@ -14,7 +14,7 @@
 ## Features
 
 ### Core Scanning
-- **50+ RegEx & YARA Rules** across threat categories: exfiltration, sensitive data access, obfuscation, ransomware, supply chain, and IDE malware
+- **116 built-in RegEx rules + 208 secret patterns (opt-in `--secrets`) + YARA** (3 built-in rules and 2 GuardDog rules) across threat categories: exfiltration, sensitive data access, obfuscation, ransomware, supply chain, and IDE malware
 - **Rust Speed** — compiled binary, multi-threaded WalkDir scanner, zero-copy regex matching
 - **Safe by Design** — clones repos read-only via `git clone --depth 1`, never executes untrusted code, auto-cleanup with RAII temp dirs
 - **File coverage** — the RegEx rules run on code and script files (`.py .pyw .js .ts .mts .cts .jsx .tsx .mjs .cjs .sh .bat .cmd .ps1 .psm1 .vbs .php .java .kt .rb .go .rs .lua .pl .cs .swift .groovy .gradle`), on `package.json`, `setup.py`, `manifest.json`, `plugin.xml`, `Dockerfile`, `Makefile` and `Justfile`, and on `.yml`/`.yaml` for the exfiltration, network, supply-chain and secret rules only; YARA runs on every file. In a package, a file that runs is read as code whatever its name: what `main`, `bin` and `exports` name, a file an install script hands to an interpreter (`"postinstall": "node install.txt"`), and an extensionless file a relative `require` loads. In a checkout scanned in place, minified or vendored files (`*.min.js`, `*bundle*.js`, `vendor/`, `dist/`, `node_modules/`) get YARA only
@@ -45,6 +45,7 @@
 ### Deep Static Binary Triage (v1.3)
 - **Binary Metadata** — detects PE, ELF, Mach-O, Java class, WebAssembly, archives, and scripts; extracts SHA-256, architecture, bitness, entrypoint, sections, and imports
 - **Packer & Entropy Detection** — identifies UPX, ASPack, MPRESS, Themida, VMProtect, Enigma, and high-entropy/encrypted executable sections
+- **Deep artifact parsing** (under `--deep-triage`) — .NET PE metadata (`#~`/`#Strings`/`#US` heaps, type names), Android APK/DEX (`classes*.dex` string IDs and class descriptors), JVM `.class`/`.jar` constant pools, and UPX packing detection; extracted indicators and suspicious strings become findings and IOCs before the score, with strict size/count bounds and no execution
 - **Capability Mapping** — maps static rules and binary indicators to MITRE ATT&CK techniques
 - **Optional Deep Tools** — integrates `capa`, `FLOSS`, and `DIE` when available, with bounded execution and graceful fallback
 - **Safe by Design** — never executes samples; all triage is static and read-only
@@ -137,6 +138,11 @@ For `npm:` and `pypi:` targets, what the registry says about the scanned version
 - `kalascan diff <old> <new>` scans both versions and lists the capabilities only the new one has; `--fail-on-new high` exits 1 for CI dependency/extension bump gates
 - Works with any target: `npm:pkg@1.0.0`, `pypi:pkg==1.0`, `publisher.ext@1.2.0`, local `.vsix` / directories
 
+### Cross-Scan Campaign Correlation
+- `kalascan campaigns [--limit 200] [--min-shared 2] [--format text|json]` clusters completed scans in the server history (`kalascan.db`) that share indicators: IOC hosts (weight 3), ATT&CK techniques (2), rule ids (2), finding fingerprints (2) and file paths (1). Two scans are linked when their shared weighted score reaches `--min-shared` and at least one strong indicator is shared (file paths alone never link); clusters merge transitively
+- Each campaign carries a deterministic id, the scan ids, shared indicators by kind, the highest risk score and first/last seen timestamps; output is bounded (100 campaigns, 50 scan ids, 25 indicators per kind) and control characters are stripped from text output
+- Also available at `GET /api/campaigns?limit=&min_shared=` (viewer role, `limit` capped at 1,000)
+
 ### Installed Extension Audit
 - `kalascan installed` finds VS Code, Insiders, VSCodium, Cursor and Windsurf extensions, Chrome / Edge / Brave / Chromium extensions, Claude Code plugins and skills, and the MCP and hook configs of Cursor, Windsurf, Claude Code, Claude Desktop, VS Code and Gemini CLI on this machine and scans each one offline, in place, highest risk first (`--min-risk`, `--fail-on-risk`, `--format json`). Of `~/.claude.json` only the MCP servers are scanned; the rest is Claude Code's own state. Symlinked skill folders are not followed; scan them with `kalascan scan <path>`
 
@@ -160,6 +166,7 @@ For `npm:` and `pypi:` targets, what the registry says about the scanned version
 - Every scan lists the external URLs and public IPs the code refers to (`iocs` in JSON, an INDICATORS section in text), skipping documentation/registry hosts
 - Set `URLHAUS_AUTH_KEY` (abuse.ch) to check each URL exactly against URLhaus; a listed URL is a critical `Known Malicious URL (URLhaus)` finding
 - `--format stix` exports them as a STIX 2.1 bundle (indicators, ATT&CK attack-patterns, a report) for MISP or OpenCTI; `--format osv` writes an OSV malicious-package record for an `npm:name@version` / `pypi:name==version` scan that reached "danger" (a local `x_KALASCAN-` id, not an assigned `MAL-` id)
+- **SOC hunting exports** — `--format sigma` (Sigma 2.x multi-document YAML), `--format suricata` (Suricata 6/7 rules), `--format kql` (Microsoft Defender/Sentinel), `--format spl` (Splunk) and `--format eql` (Elastic) turn the scan's findings, IOCs and ATT&CK techniques into ready-to-adapt rules/queries; all are deterministic, injection-safe and capped per scan. See [docs/hunting-exports.md](docs/hunting-exports.md)
 
 ### Rules as Data
 - Built-in RegEx rules live in [`rules/builtin.toml`](rules/builtin.toml) with stable ids (`KS-EXF-001`, …), severity, scope and `matches` / `ignores` examples that are verified every time the rules load
@@ -177,7 +184,7 @@ For `npm:` and `pypi:` targets, what the registry says about the scanned version
 - `kalascan rules` lists ids; `kalascan rules KS-SUP-009` explains one
 
 ### Detection Quality
-- [`eval/`](eval/README.md) holds a labelled corpus (malicious samples from DataDog, pypi_malregistry and an ASE 2026 npm study, plus popular and random clean packages, extensions and AI agent skills) and the harness that measures it. Current: **644 of the 876 malicious packages and extensions never used for tuning are caught (74%, 95% interval 70-76), and 62 of 131 samples published after the rules were written (47%, 39-56), which is the rate to expect on new malware. By set: 107 of 147 in the original holdout, 84 of 95 from a second PyPI source, 159 of 200 from a second npm source (mostly 2021-2024), 34 of 59 and 14 of 24 of the newest npm samples, 91 of 156 and 155 of 195 in two later draws. By ecosystem: PyPI 215 of 248 (87%), IDE extensions 32 of 48 (67%), npm 397 of 580 (68%); AI agent skills, measured since ruleset 2026.11.10 and not in the 876, 19 of 102 (19%, 12-27), 49 of 102 with `--ai`. Scanning dependencies that were days old would add 12 (replayed, not in the rate). No false positive across the 3,823 clean samples (one AI skill can no longer be fetched, so 3,822 are scanned; 227 popular ones, 2,581 packages drawn at random from npm and PyPI, 533 extensions from Open VSX, 482 AI agent skills from GitHub); before they were looked at, 19 of 2,584 random packages were flagged (0.7%), 21 of 542 random extensions (3.9%) and 6 of 487 skills (1.2%)**. On the 883 holdout samples GuardDog 3.2.0 catches 608 (KalaScan 639) and flags 133 of 453 clean holdout packages (29%); the eval README has the method and the caveats; CI fails a PR that makes any clean sample cross risk 50
+- [`eval/`](eval/README.md) holds a labelled corpus (6,017 entries: 2,182 malicious from DataDog, pypi_malregistry and an ASE 2026 npm study; 3,835 clean from public registries, marketplaces and GitHub skills) and the harness that measures it. Current (ruleset 2026.11.16): **644 of the 876 malicious packages and extensions never used for tuning are caught (74%, 95% interval 70-76); across the full holdout 725 of 1,109 (65%, 63-68); and 62 of 131 samples published after the rules were written (47%, 39-56), which is the rate to expect on new malware**. By set: 107 of 147 in the original holdout, 84 of 95 from a second PyPI source, 159 of 200 from a second npm source (mostly 2021-2024), 34 of 59 and 14 of 24 of the newest npm samples, 91 of 156 and 155 of 195 in two later draws. By ecosystem: PyPI 215 of 248 (87%), IDE extensions 32 of 48 (67%), npm 397 of 580 (68%); AI agent skills, measured since ruleset 2026.11.10 and not in the 876, 19 of 102 (19%, 12-27), 49 of 102 with `--ai`. Scanning dependencies that were days old would add 12 (replayed, not in the rate). **0 of the 3,822 clean samples scanned are flagged** (3,835 entries; 13 could not be fetched or scanned — 227 popular packages, 2,590 packages drawn at random from npm and PyPI (2,581 scanned), 536 extensions (533 scanned), 482 AI agent skills (481 scanned)). That 0 is after flagged clean samples were read and fixed: **first contact** was 19 of 2,584 random packages (0.7%), 21 of 542 random extensions (3.9%), 6 of 487 skills (1.2%) and 574 of 21,257 newly published releases (2.7%, about 1.7% after the fixes). On the 883 holdout samples GuardDog 3.2.0 catches 608 (KalaScan 639) and flags 133 of 453 clean holdout packages (29%). **What the numbers do not say:** recall on the corpus is not gated in CI (only the clean false-positive gate and the inert evasion baseline run); only threshold 50 and score model v1 are gated; and `--deobfuscate`, `--emulate`, `--sandbox` and `--deep-triage` did not change the verdict in their one measurement — they help read a result — while the built-in .NET/APK-DEX/JVM/UPX parsing added under `--deep-triage` has no measured rate yet. The eval README has the method and the caveats; CI fails a PR that makes any clean sample cross risk 50
 - [`docs/coverage.md`](docs/coverage.md) (`kalascan rules --coverage`) places every finding in ATT&CK and MBC and lists which supply-chain attack vectors (Ladisa et al., IEEE S&P 2023) are covered, which are gaps and which a package scan cannot see; [`docs/scoring.md`](docs/scoring.md) explains the risk score and the opt-in `--score-model v2`; [`docs/methodology.md`](docs/methodology.md) states what is claimed, the threat model and the known limits, and [`eval/results/`](eval/results/README.md) keeps the aggregate result of each ruleset version
 - [`docs/evasion.md`](docs/evasion.md) (`python3 eval/evasion.py`) measures how often a caught payload stays caught when it is rewritten the way attackers rewrite code: 211 of 212 variants (100%, 97-100). Nine rewrites added with ruleset 2026.11.16 (a blob in a variable, in pieces, under zlib or XOR, a string table, a long comment before the send, the secret read in another module) brought the suite from 153 to 212 variants, and ruleset 2026.11.15 caught 181 of them on the first run; the decoding and chain changes of 2026.11.16 were made for those misses. Two rewrites stacked: 1,649 of 1,693
 
@@ -222,9 +229,10 @@ An agent reads `SKILL.md`, `CLAUDE.md`, `AGENTS.md`, `.cursorrules`, `.cursor/ru
 
 ### Runtime MCP Gateway (prototype)
 `kalascan agent` audits an agent's MCP surface statically; the runtime gateway in [`gateway/`](gateway/README.md) sits on the live stdio pipe of an MCP server and enforces a policy on the calls the agent actually makes. It is a Python component (Python >= 3.10, standard library only at runtime) and does not change the Rust binary, the ruleset or the scan verdict; the full guide is [`gateway/README.md`](gateway/README.md).
+- **Status:** alpha prototype, not bundled in the Rust binary or release archives. Its threat model, limits and the approval key setup are in the gateway README.
 - **MCP stdio proxy** — reads the same MCP configs `kalascan agent` audits (`.mcp.json`, `claude_desktop_config.json`, VS Code `servers`, OpenCode `mcp`, `.claude.json` projects, MCP bundles) or `--command`, starts the upstream server and bridges JSON-RPC both ways. `initialize`, notifications, server-to-client requests and client responses pass through unchanged; responses are matched by id, not arrival order. Remote (HTTP/SSE) transports are refused, not bypassed.
 - **Policy** — allow/deny/approval per tool, tiers (`read`/`analyze`/`execute`), glob allow/deny lists and a fail-closed default. Presets: `default` (unknown tools denied), `generic` (every tool needs approval) and `flare-vm-mcp` (all 43 flare-vm-mcp tools: read/analyze allowed, the 18 execute-tier tools — `run_command`, `gui_launch`, GUI input, Procmon/tshark, `frida_run`, `x64dbg_open`, `cdb_debug`, `dump_process` — operator-gated). A `deny` glob is a hard deny; an explicit action beats a tier; a tier beats an allow glob.
-- **Out-of-band approval** — an approval call never reaches the upstream server until a human runs `kalascan-gateway approve <id>` in a separate terminal and confirms on stdin. Approval is bound to the exact server/tool/arguments SHA-256 digest, single-use (the decision is consumed before forwarding), expires, and can be HMAC-signed with a key the agent's environment does not hold; forged, tampered, replayed or mis-signed decisions are rejected. An LLM cannot approve via tool arguments or `confirm=true`.
+- **Out-of-band approval** — an approval call never reaches the upstream server until a human runs `kalascan-gateway approve <id>` in a separate terminal and confirms on stdin. Approval is bound to the exact server/tool/arguments SHA-256 digest, single-use (the decision is consumed before forwarding), expires, and is **HMAC-SHA256-signed by default**: `run` refuses to start in `approval.mode=wait` and `approve` refuses to write a decision when `KALASCAN_GATEWAY_APPROVAL_KEY` (or `approval.key_env`) is unset; unsigned/tampered/replayed/mis-signed decisions are rejected. The key is stripped from the upstream environment and never logged. An explicit `--allow-unsigned-approvals` (or `KALASCAN_GATEWAY_ALLOW_UNSIGNED_APPROVALS=1`) escape hatch prints a warning and marks the audit record; it is for local development only. An LLM cannot approve via tool arguments or `confirm=true`.
 - **Audit** — one JSONL record per event (`tool_call` before forwarding, `tool_result` after, `tools_list`, `approval_request`, `approval_decision`, `prompt_injection`, ...) with redacted arguments/result previews, bounded sizes, optional SHA-256 hash chain and `kalascan-gateway audit-verify`. `audit.fail_closed` (default on) refuses to start and stops a call before forwarding when the audit log cannot be written.
 - **Prompt injection** — heuristics over `tools/list` descriptions/schemas and `tools/call` result text (instruction override, concealment, exfiltration, download-and-execute, tool shadowing, hidden Unicode tags/bidi/zero-width). `flag` is the default (security tooling legitimately returns injection-like sample text); a policy can set `on_tools_list`/`on_tool_result` to `block`, which removes and quarantines flagged tools and withholds flagged results. The detector is heuristic and documented as such, not a guarantee.
 - Try it with the fake MCP server in `gateway/tests/` (`gateway/.venv/bin/python -m pytest gateway`); CI has a `gateway` job for the suite and the package install. What it does not cover — an agent with host shell/file access, a malicious upstream, data exfiltration through an allowed tool, flare-vm-mcp's own confirm/token policy, redaction and hash-chain limits — is in the gateway README's threat model.
@@ -242,6 +250,7 @@ An agent reads `SKILL.md`, `CLAUDE.md`, `AGENTS.md`, `.cursorrules`, `.cursor/ru
 
 ### Dependency CVE Audit (OSV API)
 - Automatically inspects project manifests: `package.json` (npm), `Cargo.lock` (Rust), and `requirements.txt` (Python)
+- **More ecosystems for `--cve` and SBOM:** root-level `go.mod`/`go.sum` (Go), `pom.xml` (Maven, literal versions and simple `<properties>`), `packages.lock.json`/`*.csproj` (NuGet, exact versions), `Gemfile.lock` (RubyGems) and `composer.lock` (Packagist) are parsed with strict file/entry bounds and no symlink escape; ranges, unresolved `${properties}`, git and local sources are skipped. These feed OSV lookups (`--cve`) and `kalascan sbom` (CycloneDX purls: `pkg:golang`, `pkg:maven/group/artifact`, `pkg:nuget`, `pkg:gem`, `pkg:composer`). `kalascan deps`, `guard` and `watch` still cover npm, PyPI and crates only
 - In a directory or repository with a lockfile `kalascan deps` reads (`package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `bun.lock`, `poetry.lock`, `uv.lock`, `pdm.lock`, …), the exact versions it pins are looked up, transitive and development packages included, in place of that ecosystem's manifest entries: `package.json` only gives a range (`^4.17.0`, looked up as 4.17.0) and the direct dependencies. A lockfile entry from a mirror or git is looked up under its name and version when it has both. A package or extension (`npm:`, `.vsix`, `.tgz`, …) is looked up by its manifest, as before
 - Batch queries the official [OSV (Open Source Vulnerabilities)](https://osv.dev/) database for known security advisories (1000 packages per request, no truncation)
 - OSV `MAL-*` advisories (known malicious packages) are reported as critical `Malicious Package` findings and scored as malware evidence, not dependency hygiene. When OSV cannot be reached the result's `warnings` say that advisories and malicious-package records were not checked
@@ -249,7 +258,7 @@ An agent reads `SKILL.md`, `CLAUDE.md`, `AGENTS.md`, `.cursorrules`, `.cursor/ru
 ### Standalone CLI Subcommands (CI/CD Gates)
 - Run headless scans in terminal or automated pipelines without starting the web server
 - Configurable quality gates via `--fail-on-risk <SCORE>` (exits with code 1 if risk threshold is exceeded)
-- Export formats: `--format <text|json|md|html|sarif|csv|junit|github|stix|osv>` and `--output <FILE>`; a value that is none of these is an error, not a text report. With `--output` the terminal gets one line with the risk score and the critical findings and chains
+- Export formats: `--format <text|json|md|html|pdf|sarif|csv|junit|github|stix|osv|sigma|suricata|kql|spl|eql>` and `--output <FILE>`; a value that is none of these is an error, not a text report. With `--output` the terminal gets one line with the risk score and the critical findings and chains. `pdf` is a binary report: `-o report.pdf` writes it to the file; without `-o` it writes raw PDF bytes to stdout and nothing else. The HTML report also embeds an inline SVG attack graph (repository → findings/chains → ATT&CK/IOCs, max 24 nodes, no script/CDN). See [docs/hunting-exports.md](docs/hunting-exports.md) for the hunting formats
 - A finding names its rule by an id made from the rule's name (`Discord Webhook` is `discord-webhook`): `rule_id` in the JSON, the last column of the CSV, `ruleId` in SARIF. The JSON and the web UI also give the rule's description, ATT&CK techniques and MBC objectives where the rules hold them; findings raised by code (chains, data flow, registry checks) have no description
 
 ### CI Workflow Features (v1.6)
@@ -270,12 +279,14 @@ An agent reads `SKILL.md`, `CLAUDE.md`, `AGENTS.md`, `.cursorrules`, `.cursor/ru
 - `kalascan user add <name> --role viewer|operator|admin` prints a bearer token once (stored as a salted `sha256`, never recoverable)
 - Roles: **viewer** (read results), **operator** (submit/cancel scans), **admin** (view audit log)
 - `kalascan user list` / `kalascan user remove <name>`; `KALASCAN_TOKEN` still works as a legacy admin token
-- Every submit, cancel, login failure and user change is written to an append-only `audit_log` (`GET /api/audit`, admin only). Requests without valid credentials write at most 30 rows a minute and are listed apart from real actions, so a flood of 401s cannot hide them
+- Every submit, cancel, login failure and user change is written to an append-only, hash-chained `audit_log` (`GET /api/audit`, admin only; database schema 7). Requests without valid credentials write at most 30 rows a minute and are listed apart from real actions, so a flood of 401s cannot hide them
+- `kalascan audit verify` (and `GET /api/audit/verify`, admin only) recomputes the chain and reports `ok`, row count, first broken row and head hash; it exits 1 when a row was edited, deleted or inserted outside the audit path. The chain is tamper-evident, not tamper-proof: an attacker with write access to the database can recompute it, and deleting the newest rows is only detectable with an externally anchored head hash
 - A server that started with a token or users keeps requiring auth when its last user is removed
 
 ### Observability & Standards (v1.8)
 - `GET /healthz` — liveness probe; `GET /metrics` — Prometheus metrics (queue depth, active scans, durations, rule hits)
-- `GET /openapi.yaml` — OpenAPI 3.0 spec; extra report formats `csv`, `junit`, `github` (workflow annotations), `stix` (STIX 2.1 bundle: IOCs as indicators, ATT&CK techniques as attack-patterns) and `osv` (OSV malicious-package record for an `npm:name@version` / `pypi:name==version` scan that scored "danger")
+- `GET /openapi.yaml` — OpenAPI 3.0 spec; extra report formats `csv`, `junit`, `github` (workflow annotations), `pdf` (`application/pdf`, attachment `report.pdf`), `stix` (STIX 2.1 bundle: IOCs as indicators, ATT&CK techniques as attack-patterns), `osv` (OSV malicious-package record for an `npm:name@version` / `pypi:name==version` scan that scored "danger"), and the hunting formats `sigma`, `suricata`, `kql`, `spl`, `eql`
+- `GET /api/campaigns` — cross-scan campaign clusters (`CampaignReport`); `GET /api/audit/verify` — audit hash-chain status (admin)
 - `kalascan rules` lists built-in rules; `kalascan rules <name>` explains a rule and shows its pattern
 - `GET /api/sbom?path=…` — CycloneDX 1.5 SBOM for a directory under the server working dir (auth required, path traversal blocked)
 
@@ -337,6 +348,7 @@ Accepted keys: `format`, `fail_on_risk`, `baseline`, `new_only`, `ignore`, `secr
 ### AI Deep Analysis
 - **Multi-Provider LLM Support**: Ollama (local), OpenAI, DeepSeek, 9Router (local proxy), or any OpenAI-compatible custom endpoint
 - Structured malware analysis system prompt returning risk assessment JSON
+- **Redaction before the model** — code snippets and agent-file text are passed through `redact_for_llm` first: PEM/OpenSSH/PGP keys, cloud and API tokens (AWS, GitHub, Slack, OpenAI, Anthropic, Gemini), JWTs, `Authorization` headers and `api_key`/`password`/`secret`/`token` assignments are replaced with `[REDACTED_SECRET]` (e-mail addresses with `[REDACTED_EMAIL]`), including for local models. The redaction is best-effort pattern matching, not a data-loss guarantee; the findings still carry the raw context
 - **Agent skills by meaning**: on a skill or other agent file, `--ai` sends the file's text (12,000 characters at most, `SKILL.md` first) with a prompt that asks what the words tell the agent to do. A malicious verdict at risk 70 or more there counts as a verdict; a verdict on text that was cut at the limit, and a failed call, are named in the result's `warnings`. Measured with DeepSeek (`deepseek-chat`): holdout skills 49 of 102 caught instead of 19, 0 of 478 clean skills flagged after two were read and moved to `dev` (eval/README.md). The text leaves the machine; for a private repository use a local model (Ollama)
 
 ### Git History Scanning
@@ -436,6 +448,18 @@ kalascan scan . --format csv -o kalascan.csv
 kalascan scan ./suspicious-repo --format stix -o scan.stix.json
 kalascan scan npm:some-package@1.2.3 --format osv -o report.osv.json
 
+# Campaigns across scan history, and audit-chain verification
+kalascan campaigns --limit 200 --min-shared 2 --format json
+kalascan audit verify
+
+# SOC hunting exports: Sigma, Suricata, KQL, SPL, EQL (see docs/hunting-exports.md)
+kalascan scan ./suspicious-repo --format sigma -o rules.yml
+kalascan scan ./suspicious-repo --format suricata -o rules.rules
+kalascan scan ./suspicious-repo --format kql -o hunt.kql
+
+# Executive PDF report (binary; -o writes the file, without -o stdout is the PDF)
+kalascan scan ./suspicious-repo --format pdf -o report.pdf
+
 # Score with the fitted weights instead of the default tiers
 kalascan scan npm:some-package@1.2.3 --score-model v2 --format json
 
@@ -493,15 +517,24 @@ URLHAUS_AUTH_KEY=... kalascan scan ./suspicious.vsix
 docker run --rm -p 3000:3000 -e KALASCAN_TOKEN="$(openssl rand -hex 32)" ghcr.io/wahidhendrawan/kalascan:latest
 # or: KALASCAN_TOKEN=... docker compose up -d
 
-# Keep the scan history and users in ./kalascan-data, and do not run as root
-mkdir -p kalascan-data
+# Keep the scan history and users in a named volume (database at /data)
+docker run --rm -p 3000:3000 -v kalascan-data:/data \
+  -e KALASCAN_TOKEN="$(openssl rand -hex 32)" ghcr.io/wahidhendrawan/kalascan:latest
+
+# Bind mount: must be writable by the image's non-root user (uid/gid 10001)
+mkdir -p kalascan-data && sudo chown 10001:10001 kalascan-data
+docker run --rm -p 3000:3000 \
+  -e KALASCAN_HOME=/data -v "$PWD/kalascan-data:/data" \
+  -e KALASCAN_TOKEN="$(openssl rand -hex 32)" ghcr.io/wahidhendrawan/kalascan:latest
+
+# Or override the runtime user to your own uid/gid with a directory you own
 docker run --rm -p 3000:3000 --user "$(id -u):$(id -g)" \
   -e KALASCAN_HOME=/data -v "$PWD/kalascan-data:/data" \
   -e KALASCAN_TOKEN="$(openssl rand -hex 32)" ghcr.io/wahidhendrawan/kalascan:latest
 ```
 Images are published for `linux/amd64` and `linux/arm64`: `:latest` is the `main` branch, and a release after 1.26.0 is also published under its version (the tag `v1.2.3` as `:1.2.3`). The container listens on `0.0.0.0`, so a token (or users) is required; see [Securing the Web UI](#securing-the-web-ui).
 
-The server keeps its database (`kalascan.db`: history, users, audit log) in `KALASCAN_HOME`, by default the working directory, `/app` in the image; without a volume it is lost with the container. The image runs as root, because a volume it has already written would not be writable for another user. With `--user` the database directory has to be writable for that user, as above, and `--sandbox` cannot reach a mounted Docker socket that only root may open.
+The image runs the server as the unprivileged user `kalascan` (uid/gid 10001) and keeps its database (`kalascan.db`: history, users, audit log) in `/data` (`KALASCAN_HOME` is set there); without a volume it is lost with the container. A named volume is created with that ownership; a host bind mount must be writable by uid 10001, or pass `--user "$(id -u):$(id -g)"` with a directory that user owns. `--sandbox` is opt-in and CLI-only: the image ships no Docker CLI, and using it from a container would need the host's `/var/run/docker.sock` plus socket access for the non-root user, which is root-equivalent (see [docs/web-ui-security.md](docs/web-ui-security.md)).
 
 ### Scan performance
 - Files are scanned in parallel across available CPU cores (up to 16 workers); findings keep deterministic order
@@ -596,18 +629,21 @@ KalaScan/
 │   ├── attack.rs          # MITRE ATT&CK technique table and per-finding mapping
 │   ├── taxonomy.rs        # MBC objectives, supply-chain attack vectors, coverage table
 │   ├── triage.rs          # Deep static binary triage (goblin, capa/FLOSS/DIE)
+│   ├── artifact_deep.rs   # Deep artifact parsing: .NET metadata, APK/DEX, JVM, UPX
 │   ├── deobfuscate.rs     # Recursive decoding chains & recovered payloads
 │   ├── emulate.rs         # Bounded x86/x64 static emulation (iced-x86)
 │   ├── sandbox.rs         # Opt-in Docker sandbox runner & strace parser
+│   ├── campaign.rs        # Cross-scan campaign correlation from scan history
 │   ├── ttp.rs             # Unified ATT&CK technique & kill-chain aggregation
 │   ├── cve.rs             # Manifest dependency extractor & OSV API client
+│   ├── ecosystems.rs      # Go/Maven/NuGet/RubyGems/Composer manifest parsers (--cve, SBOM)
 │   ├── ai_analyzer.rs     # Ollama / OpenAI / DeepSeek / 9Router integration
-│   ├── db.rs              # SQLite scan history persistence & migrations
+│   ├── db.rs              # SQLite scan history, audit hash-chain & migrations (v7)
 │   ├── auth.rs            # Multi-user RBAC tokens, principals, audit helpers
 │   ├── metrics.rs         # Prometheus counters/gauges (atomic, lock-free)
 │   ├── git_history.rs     # Commit history scanner
 │   ├── baseline.rs        # Finding fingerprints, baselines & .kalascanignore
-│   └── export.rs          # MD + SARIF + CSV + JUnit + GitHub export (HTML, STIX, OSV in export/)
+│   └── export.rs          # MD + SARIF + CSV + JUnit + GitHub export (HTML, PDF, STIX, OSV, hunting in export/)
 ├── gateway/               # Runtime MCP gateway (Python prototype; see gateway/README.md)
 │   ├── kalascan_gateway/  # stdio proxy, policy presets, out-of-band approval, audit chain, injection checks
 │   ├── examples/          # flare-vm-mcp client/upstream configs and a policy overlay
@@ -626,7 +662,7 @@ KalaScan/
 ├── .github/workflows/
 │   ├── ci.yml             # Rust build + test
 │   ├── release.yml        # Cross-platform binary upload on tags
-│   ├── security.yml       # Gitleaks + Trivy container scan
+│   ├── security.yml       # Gitleaks + Trivy (blocks fixable CRITICAL)
 │   ├── dependency-review.yml
 │   ├── eval.yml           # False-positive gate on the clean corpus (PRs and weekly)
 │   ├── docker.yml         # Multi-arch build + push to ghcr.io
@@ -653,13 +689,14 @@ KalaScan/
 | **File Access** | Browser profiles, crypto wallets, Discord tokens, SSH keys, `.env`/`.npmrc`, password managers, Chrome cookies/local storage |
 | **Obfuscation** | `eval()`/`exec()`, `b64decode` chains, `subprocess`/`os.system`, PowerShell `-EncodedCommand`, process injection APIs, DLL loading, JetBrains classloading & reflection |
 | **Advanced Obfuscation** | Shannon high-entropy string blobs (> 5.2), invisible Unicode zero-width characters, Trojan Source BiDi control characters (CVE-2021-42574), confusable Cyrillic homoglyphs |
-| **Deep Static Triage** | PE/ELF/Mach-O metadata, SHA-256, section entropy, packer signatures, suspicious imports, capa/FLOSS/DIE capabilities, ATT&CK mapping |
+| **Deep Static Triage** | PE/ELF/Mach-O metadata, SHA-256, section entropy, packer signatures, suspicious imports, capa/FLOSS/DIE capabilities, ATT&CK mapping; built-in .NET metadata, APK/DEX, JVM `.class`/`.jar` and UPX parsing under `--deep-triage` |
+| **SOC Hunting Exports** | Sigma 2.x, Suricata 6/7, KQL, SPL and EQL from findings, IOCs and ATT&CK; PDF executive report and inline SVG attack graph |
 | **Recursive Deobfuscation** | Nested base64/hex/URL/PowerShell/char-code/Unicode/ROT13/XOR/gzip/zlib layers, decoded payload previews, ATT&CK mapping |
 | **Safe Static Emulation** | Bounded x86/x64 entrypoint emulation, PE import stubs, API call tracing, stack string recovery, ATT&CK mapping |
 | **TTP / ATT&CK Coverage** | Unified technique/tactic aggregation, kill-chain ordering, coverage scoring, capped risk contribution |
 | **Docker Sandbox (opt-in)** | Isolated ELF execution, strace process/network/file telemetry, credential & persistence access detection, ATT&CK enrichment, graceful fallback |
 | **YARA Rules** | Reverse shells (`/bin/bash -i`, `nc -e`, `pty.spawn`), crypto wallet drainers (`drainAll`, `signTypedData_v4`), Discord webhook credential stealers |
-| **Dependency CVEs** | Known vulnerabilities in the versions a lockfile pins, or in `package.json`, `Cargo.lock`, and `requirements.txt`, via OSV database |
+| **Dependency CVEs** | Known vulnerabilities in the versions a lockfile pins, or in `package.json`, `Cargo.lock`, `requirements.txt`, and Go/Maven/NuGet/RubyGems/Composer manifests, via OSV database |
 | **IDE & Extension Malware** | VS Code session/token theft (`getSession`), clipboard snooping (`clipboard.readText`), workspace file exfiltration (`findFiles`), wildcard auto-activation (`*`, `onStartupFinished`), browser extension `<all_urls>` / `debugger` permissions |
 | **Ransomware** | File encryption functions (`fernet.encrypt`), shadow copy deletion (`vssadmin`), encrypted extensions, ransom note text |
 | **Supply Chain** | npm `postinstall`/`preinstall` scripts, `setup.py` install hooks and stagers, typo-squatted package names (edit distance), dependency-confusion versions, remote executable downloads, `curl … \| sh` / `irm … \| iex` cradles, OSV `MAL-*` malicious packages |
@@ -706,7 +743,8 @@ KALASCAN_ADDR=0.0.0.0:8080 cargo run --release
 - **Release**: tagged `v*` builds upload cross-platform `kalascan` binaries via `.github/workflows/release.yml`; the tag must match `Cargo.toml` and have a `CHANGELOG.md` section, and the assets ship with a CycloneDX SBOM, keyless cosign signatures and SLSA provenance
 - **Dependabot**: grouped weekly minor/patch updates for Cargo, Docker and Actions, auto-merged once CI passes
 - **Scorecard**: OpenSSF Scorecard runs weekly
-- **Security**: Gitleaks (secret detection) + Trivy (vuln + secret + misconfig scan)
+- **Security**: Gitleaks (secret detection) + Trivy (vuln + secret + misconfig scan). Trivy reports HIGH/CRITICAL and a blocking step fails the workflow on any fixable CRITICAL vulnerability or misconfiguration; unfixed CRITICALs are reported but do not fail (`--ignore-unfixed`), and secrets are gated by Gitleaks (Trivy's secret findings stay in the report step because its detector flags the fake examples in `rules/builtin.toml`)
+- **Detection integrity**: `cargo test` and the CI `build` job compare the binary's detection fingerprint with `detection` in `eval/results/<RULESET_VERSION>.json`; the `ruleset` job reads the watched detection modules from `build.rs` and demands a new `RULESET_VERSION` when they change. CI also runs the inert evasion baseline (`eval/evasion.py --baseline eval/evasion-baseline.json`) and fails when a rewrite caught in the baseline is missed; `python3 eval/corpus_stats.py --check` keeps the corpus table in `docs/methodology.md` in sync with `eval/corpus.json`
 - **Docker**: Multi-stage build published to `ghcr.io/wahidhendrawan/kalascan` on push to main (`:latest`) and on a release tag (`:<version>`)
 - **Dependency Review**: Audits dependency changes on PRs
 - **Detection eval**: scans the clean corpus on PRs touching `src/`, `rules/`, `eval/` or `Cargo.lock` and once a week; any clean sample at risk ≥ 50 fails the build. The malicious half is never run in CI (live malware); recall is measured by hand and recorded in `eval/results/`

@@ -21,7 +21,27 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
       - run: python3 eval/run_eval.py --self-test
+      - run: python3 eval/corpus_stats.py --check
       - run: cargo build --release --locked
+      # The detection fingerprint is enforced, not only recorded: the binary
+      # that just built must name the record of its ruleset version. A change
+      # that moves no default-scan verdict is recorded with detection_measured
+      # and detection_note; anything else needs a new version + measurement.
+      - name: Detection fingerprint matches the measured record
+        run: |
+          version=$(./target/release/kalascan rules | awk -F': ' '/^Ruleset version:/{print $2}')
+          fingerprint=$(./target/release/kalascan rules | awk -F': ' '/^Detection fingerprint:/{print $2}')
+          recorded=$(python3 -c "import json,sys; print(json.load(open('eval/results/'+sys.argv[1]+'.json'))['detection'])" "$version")
+          if [ "$fingerprint" != "$recorded" ]; then
+            echo "::error::detection fingerprint $fingerprint differs from eval/results/$version.json ($recorded): bump RULESET_VERSION and measure the corpus, or document detection_measured/detection_note"
+            exit 1
+          fi
+      # Recall on the live corpus needs malware and stays manual (eval/README.md).
+      # The inert evasion suite is safe to run here: a rewrite caught in the
+      # baseline that a change lets through fails the job, so a rule change
+      # cannot silently lose robustness.
+      - name: Evasion baseline (inert fixtures)
+        run: python3 eval/evasion.py --kalascan target/release/kalascan --baseline eval/evasion-baseline.json
       # Self-scan: workflows, Dockerfile and install.sh; the files that hold
       # detection signatures are listed in .kalascanignore.
       - run: ./target/release/kalascan scan . --fail-on-risk 30
@@ -67,9 +87,11 @@ jobs:
 
   # A change to what decides a verdict is a new ruleset: it needs a new
   # RULESET_VERSION, and `cargo test` then needs the results file that
-  # measured it (eval/results/<version>.json). A change to those files that
-  # moves no verdict (a refactor, a test) carries the `ruleset-unchanged`
-  # label; re-run the job after adding it.
+  # measured it (eval/results/<version>.json) with a matching detection
+  # fingerprint. The watched module list is read from build.rs so the two
+  # cannot drift apart. A change to those files that moves no verdict (a
+  # refactor, a test) carries the `ruleset-unchanged` label and documents the
+  # fingerprint alias; re-run the job after adding it.
   ruleset:
     if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ruleset-unchanged')
     runs-on: ubuntu-latest
@@ -80,9 +102,8 @@ jobs:
       - env:
           BASE: origin/${{ github.base_ref }}
         run: |
-          changed=$(git diff --name-only "$BASE"...HEAD -- rules/builtin.toml rules/weights.toml rules/yara rules/popular_extensions.tsv \
-            src/scanner.rs src/correlate.rs src/score.rs src/obfuscator.rs src/registry.rs src/reputation.rs src/agent.rs \
-            src/dataflow.rs src/deobfuscate.rs src/entropy.rs src/iocs.rs src/triage.rs src/cve.rs src/yara_engine.rs src/zipslip.rs)
+          modules=$(awk '/^const MODULES/,/^];/' build.rs | grep -o '"[a-z_]*"' | tr -d '"' | sed 's#.*#src/&.rs#' | tr '\n' ' ')
+          changed=$(git diff --name-only "$BASE"...HEAD -- rules/ $modules build.rs)
           if [ -n "$changed" ] && ! git diff "$BASE"...HEAD -- src/scanner.rs | grep -q '^+pub const RULESET_VERSION'; then
             echo "::error::changed without a new RULESET_VERSION in src/scanner.rs:" $changed
             exit 1

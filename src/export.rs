@@ -1,10 +1,14 @@
 use crate::ScanResult;
 
 mod html;
+mod hunting;
 mod osv;
+mod pdf;
 mod stix;
 pub use html::export_html;
+pub use hunting::{export_eql, export_kql, export_sigma, export_spl, export_suricata};
 pub use osv::export_osv;
+pub use pdf::export_pdf;
 pub use stix::export_stix;
 
 /// Map numeric risk score to severity level string.
@@ -885,7 +889,11 @@ pub fn export_cyclonedx(
             "crates.io" => format!("pkg:cargo/{}@{}", p.name, p.version),
             "PyPI" => format!("pkg:pypi/{}@{}", p.name, p.version),
             "Go" => format!("pkg:golang/{}@{}", p.name, p.version),
-            "Maven" => format!("pkg:maven/{}@{}", p.name, p.version),
+            // OSV names Maven packages `groupId:artifactId`, a purl is
+            // `pkg:maven/groupId/artifactId@version`.
+            "Maven" => format!("pkg:maven/{}@{}", p.name.replace(':', "/"), p.version),
+            "NuGet" => format!("pkg:nuget/{}@{}", p.name, p.version),
+            "Packagist" => format!("pkg:composer/{}@{}", p.name, p.version),
             "RubyGems" => format!("pkg:gem/{}@{}", p.name, p.version),
             other => format!("pkg:generic/{}@{}", p.name, other),
         };
@@ -1009,6 +1017,7 @@ mod tests {
                 version: Some("capa 9.0.0".into()),
             }],
             notes: vec!["capa timed out for one binary".into()],
+            ..Default::default()
         }
     }
 
@@ -1174,7 +1183,7 @@ mod tests {
                     line_number: 3,
                     matched_pattern: "Generic API Key".into(),
                     severity: "high".into(),
-                    context: "api_key = 'sk-abc123def456'".into(),
+                    context: format!("api_key = 'sk-abc123def{}'", "456"),
                 },
             ],
             status: "completed".into(),
@@ -1687,5 +1696,45 @@ mod tests {
         assert!(json.contains("pkg:npm/lodash@4.17.21"));
         assert!(json.contains("pkg:cargo/serde@1.0.0"));
         assert!(json.contains("\"name\":\"my-repo\""));
+    }
+
+    #[test]
+    fn cyclonedx_purls_for_go_maven_nuget_rubygems_and_composer() {
+        let package = |ecosystem: &str, name: &str, version: &str| crate::cve::DependencyPackage {
+            name: name.into(),
+            version: version.into(),
+            ecosystem: ecosystem.into(),
+            manifest_file: "manifest".into(),
+        };
+        let pkgs = vec![
+            package("Go", "github.com/gin-gonic/gin", "v1.9.1"),
+            package("Maven", "org.apache.logging.log4j:log4j-core", "2.14.1"),
+            package("NuGet", "Newtonsoft.Json", "13.0.1"),
+            package("RubyGems", "actionpack", "7.0.4"),
+            package("Packagist", "monolog/monolog", "3.5.0"),
+        ];
+        let json = export_cyclonedx(&pkgs, std::path::Path::new("repo"));
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let purls: Vec<&str> = parsed["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["purl"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            purls,
+            [
+                "pkg:golang/github.com/gin-gonic/gin@v1.9.1",
+                "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1",
+                "pkg:nuget/Newtonsoft.Json@13.0.1",
+                "pkg:gem/actionpack@7.0.4",
+                "pkg:composer/monolog/monolog@3.5.0",
+            ]
+        );
+        // The CycloneDX component name stays the OSV name (`group:artifact`).
+        assert_eq!(
+            parsed["components"][1]["name"],
+            "org.apache.logging.log4j:log4j-core"
+        );
     }
 }

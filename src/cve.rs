@@ -133,6 +133,39 @@ pub fn locked_packages(
     manifest
 }
 
+/// The packages declared or locked by the manifests of the five ecosystems
+/// beyond npm, PyPI and crates: Go, Maven, NuGet, RubyGems and Composer.
+/// `--cve` and `kalascan sbom` audit them; `extract_manifest_packages`,
+/// `locked_packages` and the default scan's typo-squat checks are unchanged
+/// and still read only the original manifests.
+pub fn extract_ecosystem_manifests(root: &Path) -> Vec<DependencyPackage> {
+    crate::ecosystems::extract(root)
+}
+
+/// `manifest` with the ecosystem manifests under `root` appended and the
+/// result deduplicated by `(ecosystem, name, version)`. The first entry of a
+/// triple keeps its place and its `manifest_file`; the appended ecosystem
+/// entries are already in a stable order.
+pub fn with_ecosystem_manifests(
+    root: &Path,
+    manifest: Vec<DependencyPackage>,
+) -> Vec<DependencyPackage> {
+    let mut packages = manifest;
+    packages.extend(extract_ecosystem_manifests(root));
+    let mut seen = std::collections::BTreeSet::new();
+    packages
+        .into_iter()
+        .filter(|p| seen.insert((p.ecosystem.clone(), p.name.clone(), p.version.clone())))
+        .collect()
+}
+
+/// What `kalascan sbom` reports on: the default manifests and lockfiles plus
+/// the ecosystem manifests `--cve` also audits.
+pub fn sbom_packages(root: &Path) -> Vec<DependencyPackage> {
+    let packages = locked_packages(root, extract_manifest_packages(root));
+    with_ecosystem_manifests(root, packages)
+}
+
 pub fn parse_package_json(content: &str, file_name: &str) -> Vec<DependencyPackage> {
     let mut packages = Vec::new();
     let parsed: serde_json::Value = match serde_json::from_str(content) {
@@ -1249,5 +1282,66 @@ version = "1.20.0"
             .collect();
         assert_eq!(found.len(), 1, "{:?}", found);
         assert!(found[0].context.contains("pkg-mirror.example"));
+    }
+
+    #[test]
+    fn ecosystem_manifests_join_only_the_cve_and_sbom_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"dependencies": {"lodash": "4.17.21"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("go.mod"),
+            "module example.com/app\nrequire github.com/gin-gonic/gin v1.9.1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("pom.xml"),
+            "<project><dependencies><dependency><groupId>org.slf4j</groupId><artifactId>slf4j-api</artifactId><version>2.0.12</version></dependency></dependencies></project>",
+        )
+        .unwrap();
+
+        // The default extraction and the lockfile pass are unchanged: npm only.
+        let defaults = extract_manifest_packages(dir.path());
+        assert_eq!(defaults.len(), 1);
+        assert_eq!(defaults[0].ecosystem, "npm");
+        assert_eq!(locked_packages(dir.path(), defaults).len(), 1);
+
+        let ecosystems = extract_ecosystem_manifests(dir.path());
+        assert_eq!(
+            ecosystems
+                .iter()
+                .map(|p| format!("{} {}@{}", p.ecosystem, p.name, p.version))
+                .collect::<Vec<_>>(),
+            [
+                "Go github.com/gin-gonic/gin@v1.9.1",
+                "Maven org.slf4j:slf4j-api@2.0.12",
+            ]
+        );
+
+        let sbom = sbom_packages(dir.path());
+        assert_eq!(sbom.len(), 3);
+        assert!(sbom.iter().any(|p| p.ecosystem == "npm"));
+        assert!(sbom.iter().any(|p| p.ecosystem == "Go"));
+        assert!(sbom.iter().any(|p| p.ecosystem == "Maven"));
+
+        // Merging keeps the first manifest file for a duplicate triple.
+        let existing = vec![DependencyPackage {
+            name: "org.slf4j:slf4j-api".to_string(),
+            version: "2.0.12".to_string(),
+            ecosystem: "Maven".to_string(),
+            manifest_file: "other.xml".to_string(),
+        }];
+        let merged = with_ecosystem_manifests(dir.path(), existing);
+        assert_eq!(merged.len(), 2);
+        let slf4j: Vec<_> = merged
+            .iter()
+            .filter(|p| p.name == "org.slf4j:slf4j-api")
+            .collect();
+        assert_eq!(slf4j.len(), 1);
+        assert_eq!(slf4j[0].manifest_file, "other.xml");
+        assert!(merged.iter().any(|p| p.name == "github.com/gin-gonic/gin"));
     }
 }

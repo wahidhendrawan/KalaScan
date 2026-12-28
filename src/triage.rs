@@ -39,6 +39,11 @@ pub struct TriageReport {
     pub attack_techniques: Vec<AttackTechnique>,
     pub tools: Vec<ToolStatus>,
     pub notes: Vec<String>,
+    /// Deep artifact pass (`--deep-triage` only): PE/.NET, APK/DEX,
+    /// JVM class/JAR and UPX parsing. Kept here so the report travels with
+    /// the stored `triage_json` and the default scan stays unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_deep: Option<crate::artifact_deep::ArtifactDeepReport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

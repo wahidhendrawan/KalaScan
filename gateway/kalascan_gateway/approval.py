@@ -17,12 +17,16 @@ anything.
 
 The LLM can neither approve through tool arguments nor through a
 ``confirm=true`` flag: the decision is a file written by the operator's CLI.
-If the agent can run arbitrary commands or write arbitrary files on the
-gateway host it can call the same CLI or forge a file; set
-``KALASCAN_GATEWAY_APPROVAL_KEY`` (or ``approval.key_env``) to a value the
-agent does not know and every decision is HMAC-SHA256 signed, or run the
-gateway under a different OS user/container from the agent. The threat model
-is in ``gateway/README.md``.
+Because the agent may share the gateway host's filesystem, decisions are
+**fail-closed**: an approval key (``KALASCAN_GATEWAY_APPROVAL_KEY`` or
+``approval.key_env``) is required to run in ``wait`` mode and to record a
+decision, and every decision must carry a valid HMAC-SHA256 signature.
+Unsigned, wrongly signed or tampered decisions are rejected and quarantined.
+Run the gateway under a different OS user/container from the agent so the key
+is not in the agent's environment. ``allow_unsigned`` (CLI flag
+``--allow-unsigned-approvals`` or ``KALASCAN_GATEWAY_ALLOW_UNSIGNED_APPROVALS``)
+exists only as a loud, developer-only escape hatch for tests and local
+demos. The threat model is in ``gateway/README.md``.
 """
 
 from __future__ import annotations
@@ -42,9 +46,11 @@ from typing import Any, Callable
 from .util import atomic_write_json, canonical_json, ensure_private_dir, sha256_hex, utc_now_iso
 
 DEFAULT_KEY_ENV = "KALASCAN_GATEWAY_APPROVAL_KEY"
+ALLOW_UNSIGNED_ENV = "KALASCAN_GATEWAY_ALLOW_UNSIGNED_APPROVALS"
 SIGNATURE_PREFIX = "hmac-sha256="
 DEFAULT_POLL_SECONDS = 0.05
 _ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
 
 
 class ApprovalError(RuntimeError):
@@ -61,6 +67,13 @@ def _sorted_payload(record: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in record.items() if key != "hmac"}
 
 
+def allow_unsigned_from_env(env: dict[str, str] | None = None) -> bool:
+    """Whether the explicit, developer-only unsigned-approval escape hatch is on."""
+
+    value = (env if env is not None else os.environ).get(ALLOW_UNSIGNED_ENV, "")
+    return value.strip().lower() in _TRUTHY
+
+
 def sign_decision(record: dict[str, Any], key: str | None) -> dict[str, Any]:
     """Attach an HMAC when a key is configured; never leave a stale signature."""
 
@@ -73,12 +86,20 @@ def sign_decision(record: dict[str, Any], key: str | None) -> dict[str, Any]:
     return record
 
 
-def verify_decision_signature(record: dict[str, Any], key: str | None) -> bool:
-    """A signed decision needs the key; with no key an unsigned decision is accepted."""
+def verify_decision_signature(
+    record: dict[str, Any], key: str | None, *, allow_unsigned: bool = False
+) -> bool:
+    """Verify a decision's HMAC; fail closed on a missing key or unsigned record.
+
+    With no key configured an unsigned decision is accepted only when the
+    caller explicitly opted into the developer-only escape hatch
+    (``allow_unsigned=True``); when a key is configured a valid signature is
+    always required, even with the escape hatch on.
+    """
 
     signature = record.get("hmac")
-    if key is None:
-        return signature in (None, "")
+    if not key:
+        return bool(allow_unsigned) and signature in (None, "")
     if not isinstance(signature, str) or not signature.startswith(SIGNATURE_PREFIX):
         return False
     expected = hmac.new(
@@ -190,6 +211,7 @@ class ApprovalManager:
         wait_seconds: float = 45.0,
         mode: str = "wait",
         key_env: str = DEFAULT_KEY_ENV,
+        allow_unsigned: bool = False,
         poll_interval: float = DEFAULT_POLL_SECONDS,
         clock: Callable[[], float] = time.time,
     ) -> None:
@@ -205,6 +227,7 @@ class ApprovalManager:
         self.mode = mode
         self.key_env = key_env
         self.key = os.environ.get(key_env) or None
+        self.allow_unsigned = bool(allow_unsigned)
         self.poll_interval = float(poll_interval)
         self._clock = clock
         self._stop = threading.Event()
@@ -214,6 +237,14 @@ class ApprovalManager:
         self.consumed_dir = base / "consumed"
         self.resolved_dir = base / "resolved"
         self.rejected_dir = base / "rejected"
+
+    @property
+    def signing_mode(self) -> str:
+        """Secret-free description of the decision signing mode for audit records."""
+
+        if self.key:
+            return "hmac-sha256"
+        return "unsigned-allowed" if self.allow_unsigned else "missing-key"
 
     # -- layout ---------------------------------------------------------
     def _ensure_dirs(self) -> None:
@@ -354,7 +385,12 @@ class ApprovalManager:
             raise ApprovalError("decision has no valid expiry")
         if now > float(expiry):
             raise ApprovalError("approval decision has expired")
-        if not verify_decision_signature(raw, self.key):
+        if self.key is None and not self.allow_unsigned:
+            raise ApprovalError(
+                "gateway has no approval signing key configured; the decision signature cannot "
+                "be verified"
+            )
+        if not verify_decision_signature(raw, self.key, allow_unsigned=self.allow_unsigned):
             raise ApprovalError("approval decision signature is missing or invalid")
 
     def _quarantine(self, path: Path) -> None:
@@ -448,6 +484,12 @@ class ApprovalManager:
 
         if decision not in ("allow", "deny"):
             raise ApprovalError("decision must be 'allow' or 'deny'")
+        if self.key is None and not self.allow_unsigned:
+            raise ApprovalError(
+                f"approval signing key is not set: export {self.key_env} (the gateway and the "
+                "operator must share the same value), or pass --allow-unsigned-approvals for "
+                "development only"
+            )
         self._ensure_dirs()
         now = self._clock()
         if now > request.expires_ts:

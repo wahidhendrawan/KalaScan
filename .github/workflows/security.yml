@@ -43,10 +43,27 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq trivy
           trivy --version
-      - name: Run Trivy filesystem scan
+      - name: Run Trivy filesystem scan (HIGH + CRITICAL report)
+        # Report both severities without failing the job; the blocking gate
+        # for CRITICAL is the next step. Unfixed CVEs are left out so the job
+        # does not fail on something nobody can patch yet.
         run: |
           trivy fs \
             --scanners vuln,secret,misconfig \
             --severity CRITICAL,HIGH \
+            --ignore-unfixed \
             --exit-code 0 \
+            .
+      - name: Fail on CRITICAL findings
+        # Blocking gate: any fixable CRITICAL vulnerability or misconfiguration
+        # in the repository fails the workflow. Secrets stay in the report
+        # step above: the detector flags the fake rule examples in
+        # rules/builtin.toml, and Gitleaks is the secret gate with a
+        # repository allowlist.
+        run: |
+          trivy fs \
+            --scanners vuln,misconfig \
+            --severity CRITICAL \
+            --ignore-unfixed \
+            --exit-code 1 \
             .

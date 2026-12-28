@@ -80,7 +80,13 @@ The server log on stderr holds one record per line: a line break inside a logged
 KALASCAN_TOKEN=change-me docker compose up -d
 ```
 
-The image runs the same server with the same rules, as root: the database is `/app/kalascan.db` (or `KALASCAN_HOME`), and a volume the image has written there would not be writable for another user. To run as a user of your own, give `docker run --user` a database directory that user can write (README, "Run with Docker"). The opt-in `--sandbox` pass needs Docker and the `kalascan-sandbox` image (`sandbox/Dockerfile`); its `sandbox_image` option is CLI-only.
+The image runs the same server with the same rules as an unprivileged user, `kalascan` (UID/GID 10001); the server needs no root. The database and scan history are `/data/kalascan.db` (`KALASCAN_HOME` is set to `/data` in the image), and the compose file mounts a named volume, `kalascan-data`, there so they survive the container. A host bind mount instead (`-v "$PWD/kalascan-data:/data"`) must be writable by UID 10001, or run with `--user` matching that directory's owner. The container listens on `0.0.0.0:3000` and still refuses to start without `KALASCAN_TOKEN` or users.
+
+**Sandbox (opt-in).** `--sandbox` stays off unless you ask for it; it executes samples in a separate `kalascan-sandbox` container (`sandbox/Dockerfile`) and its `sandbox_image` option is CLI-only. The server image does not ship a Docker CLI, so `--sandbox` is meant for a host install where the host's Docker is available. To use it from a container you would have to add a Docker CLI and the host's `/var/run/docker.sock`, and let the non-root user open the socket (`--group-add` with the socket's group, or `group_add` in compose). Mounting the Docker socket is equivalent to host root: only do it on a token-protected server you trust.
+
+## CI checks
+
+`.github/workflows/security.yml` runs Gitleaks and Trivy. Trivy reports `HIGH` and `CRITICAL` findings, and a second step **fails the workflow on any CRITICAL** vulnerability or misconfiguration. `--ignore-unfixed` is set for both steps, so a CRITICAL with no fixed version yet is reported without blocking the build. Secrets are gated by Gitleaks; Trivy's secret findings stay in the report step, where its detector flags the fake examples in `rules/builtin.toml`.
 
 ## Reporting
 

@@ -206,8 +206,10 @@ pub(crate) async fn start_web_server(addr: &str) -> anyhow::Result<()> {
         .route("/api/results/{id}", get(get_result))
         .route("/api/scan/{id}/status", get(scan_status))
         .route("/api/history", get(history))
+        .route("/api/campaigns", get(campaigns_endpoint))
         .route("/api/report/{id}/{format}", get(report))
         .route("/api/audit", get(audit_log))
+        .route("/api/audit/verify", get(audit_verify))
         .route("/api/sbom", get(sbom_endpoint))
         .route("/api/scan/{id}", delete(delete_scan))
         .route("/results/{id}", get(results_page))
@@ -848,6 +850,58 @@ async fn history() -> impl IntoResponse {
     }
 }
 
+/// `limit` (default 200, 0 = default, capped at 1000) and `min_shared`
+/// (default 2) from `/api/campaigns`; a malformed value is a 400, not a
+/// silent fallback to defaults.
+fn parse_campaign_query(params: &HashMap<String, String>) -> Result<(u32, usize), String> {
+    let limit = match params.get("limit") {
+        Some(raw) => raw
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| "limit must be a non-negative integer".to_string())?,
+        None => campaign::DEFAULT_SCAN_LIMIT,
+    };
+    let min_shared = match params.get("min_shared") {
+        Some(raw) => raw
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| "min_shared must be a non-negative integer".to_string())?,
+        None => campaign::DEFAULT_MIN_SHARED,
+    };
+    Ok((limit, min_shared))
+}
+
+/// Cross-scan correlation over the stored scan history. Same read access as
+/// `/api/history` (viewer under auth, anonymous on an open loopback server).
+async fn campaigns_endpoint(
+    Query(params): Query<HashMap<String, String>>,
+) -> axum::response::Response {
+    let (limit, min_shared) = match parse_campaign_query(&params) {
+        Ok(values) => values,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "success": false, "error": error })),
+            )
+                .into_response();
+        }
+    };
+    match campaign::build_campaigns_from_db(limit, min_shared) {
+        Ok(report) => Json(report).into_response(),
+        Err(e) => {
+            error!("Failed to build campaigns: {}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "success": false,
+                    "error": "Failed to build campaigns"
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
 async fn healthz() -> impl IntoResponse {
     let db_ok = db::list_scans(1).is_ok();
     Json(serde_json::json!({
@@ -901,7 +955,7 @@ async fn sbom_endpoint(
             .into_response();
     }
 
-    let packages = cve::locked_packages(&canon_root, cve::extract_manifest_packages(&canon_root));
+    let packages = cve::sbom_packages(&canon_root);
     let sbom = export::export_cyclonedx(&packages, &canon_root);
     (
         [(
@@ -964,6 +1018,77 @@ async fn audit_log(Extension(principal): Extension<auth::Principal>) -> impl Int
     }
 }
 
+/// Recompute the audit log hash chain. Admin only, like the audit log itself:
+/// the verification result names the first tampered row.
+async fn audit_verify(Extension(principal): Extension<auth::Principal>) -> impl IntoResponse {
+    if !principal.role.at_least(auth::Role::Admin) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "success": false, "error": "Admin role required" })),
+        )
+            .into_response();
+    }
+    match db::verify_audit_chain() {
+        Ok(status) => {
+            if !status.ok {
+                warn!("Audit chain verification failed: {}", status.summary());
+            }
+            Json(status).into_response()
+        }
+        Err(e) => {
+            error!("Failed to verify audit chain: {}", e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "success": false,
+                    "error": "Failed to verify audit chain"
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+/// The error `/api/report` returns for a format it does not serve.
+const INVALID_REPORT_FORMAT: &str = "Invalid format. Use 'md', 'html', 'pdf', 'sarif', 'csv', 'junit', 'github', 'stix', 'osv', 'sigma', 'suricata', 'kql', 'spl' or 'eql'";
+
+/// A stored scan written as one of the hunting / SOC formats:
+/// `(content-type, attachment filename, body)`, or `None` for every other
+/// format (those have dedicated arms in `report`).
+fn hunting_report(
+    format: &str,
+    result: &ScanResult,
+) -> Option<(&'static str, &'static str, String)> {
+    Some(match format {
+        "sigma" => (
+            "application/yaml; charset=utf-8",
+            "report.yml",
+            export::export_sigma(result),
+        ),
+        "suricata" => (
+            "text/plain; charset=utf-8",
+            "report.rules",
+            export::export_suricata(result),
+        ),
+        "kql" => (
+            "text/plain; charset=utf-8",
+            "report.kql",
+            export::export_kql(result),
+        ),
+        "spl" => (
+            "text/plain; charset=utf-8",
+            "report.spl",
+            export::export_spl(result),
+        ),
+        "eql" => (
+            "text/plain; charset=utf-8",
+            "report.eql",
+            export::export_eql(result),
+        ),
+        _ => return None,
+    })
+}
+
 async fn report(Path((id, format)): Path<(String, String)>) -> impl IntoResponse {
     match db::get_scan(&id) {
         Ok(Some(result)) => match format.as_str() {
@@ -981,6 +1106,18 @@ async fn report(Path((id, format)): Path<(String, String)>) -> impl IntoResponse
                 (
                     StatusCode::OK,
                     [("content-type", "text/html; charset=utf-8")],
+                    content,
+                )
+                    .into_response()
+            }
+            "pdf" => {
+                let content = export::export_pdf(&result);
+                (
+                    StatusCode::OK,
+                    [
+                        ("content-type", "application/pdf"),
+                        ("content-disposition", "attachment; filename=\"report.pdf\""),
+                    ],
                     content,
                 )
                     .into_response()
@@ -1048,11 +1185,38 @@ async fn report(Path((id, format)): Path<(String, String)>) -> impl IntoResponse
                         .into_response(),
                 }
             }
+            "sigma" | "suricata" | "kql" | "spl" | "eql" => {
+                // The arm and `hunting_report` list the same formats; answer
+                // with the format error rather than panicking if they drift.
+                let Some((content_type, filename, content)) = hunting_report(&format, &result)
+                else {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "success": false,
+                            "error": INVALID_REPORT_FORMAT
+                        })),
+                    )
+                        .into_response();
+                };
+                (
+                    StatusCode::OK,
+                    [
+                        ("content-type", content_type.to_string()),
+                        (
+                            "content-disposition",
+                            format!("attachment; filename=\"{filename}\""),
+                        ),
+                    ],
+                    content,
+                )
+                    .into_response()
+            }
             _ => (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({
                     "success": false,
-                    "error": "Invalid format. Use 'md', 'html', 'sarif', 'csv', 'junit', 'github', 'stix' or 'osv'"
+                    "error": INVALID_REPORT_FORMAT
                 })),
             )
                 .into_response(),
@@ -1469,6 +1633,115 @@ mod api_validation_tests {
             assert_eq!(
                 validate_api_request(&r).unwrap_err(),
                 format!("'{}' is CLI-only", field)
+            );
+        }
+    }
+
+    #[test]
+    fn hunting_report_formats_have_content_types_and_filenames() {
+        let result: ScanResult = serde_json::from_value(serde_json::json!({
+            "id": "test-1",
+            "repo_url": "https://github.com/example/repo",
+            "timestamp": "2026-07-27T12:00:00Z",
+            "total_files": 1,
+            "scanned_files": 1,
+            "total_matches": 1,
+            "risk_score": 75,
+            "ai_analysis": null,
+            "rule_matches": [{
+                "file_path": "src/x.js",
+                "line_number": 1,
+                "matched_pattern": "eval() Usage",
+                "severity": "high",
+                "context": "eval(x)"
+            }],
+            "status": "completed"
+        }))
+        .unwrap();
+        for (format, content_type, filename, marker) in [
+            (
+                "sigma",
+                "application/yaml; charset=utf-8",
+                "report.yml",
+                "KalaScan Sigma rules",
+            ),
+            (
+                "suricata",
+                "text/plain; charset=utf-8",
+                "report.rules",
+                "KalaScan Suricata rules",
+            ),
+            (
+                "kql",
+                "text/plain; charset=utf-8",
+                "report.kql",
+                "KalaScan hunting queries (KQL)",
+            ),
+            (
+                "spl",
+                "text/plain; charset=utf-8",
+                "report.spl",
+                "KalaScan hunting searches (Splunk SPL)",
+            ),
+            (
+                "eql",
+                "text/plain; charset=utf-8",
+                "report.eql",
+                "KalaScan hunting queries (Elastic EQL)",
+            ),
+        ] {
+            let (found_type, found_file, body) = hunting_report(format, &result)
+                .unwrap_or_else(|| panic!("no hunting export for {}", format));
+            assert_eq!(found_type, content_type, "{}", format);
+            assert_eq!(found_file, filename, "{}", format);
+            assert!(body.contains(marker), "{}: {}", format, body);
+        }
+        // Formats with their own arms are not hunting exports.
+        for format in [
+            "md", "html", "pdf", "sarif", "csv", "junit", "github", "stix", "osv",
+        ] {
+            assert!(hunting_report(format, &result).is_none(), "{}", format);
+        }
+        // The 400 error names every hunting format and the PDF report.
+        for format in ["pdf", "sigma", "suricata", "kql", "spl", "eql"] {
+            assert!(
+                INVALID_REPORT_FORMAT.contains(&format!("'{}'", format)),
+                "{}",
+                INVALID_REPORT_FORMAT
+            );
+        }
+    }
+
+    #[test]
+    fn campaign_query_takes_bounded_defaults_and_rejects_malformed_values() {
+        let params = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect::<HashMap<_, _>>()
+        };
+        assert_eq!(
+            parse_campaign_query(&params(&[])).unwrap(),
+            (campaign::DEFAULT_SCAN_LIMIT, campaign::DEFAULT_MIN_SHARED)
+        );
+        assert_eq!(
+            parse_campaign_query(&params(&[("limit", "50"), ("min_shared", "3")])).unwrap(),
+            (50, 3)
+        );
+        assert_eq!(
+            parse_campaign_query(&params(&[("limit", " 7 ")])).unwrap(),
+            (7, campaign::DEFAULT_MIN_SHARED)
+        );
+        for bad in [
+            &[("limit", "abc")][..],
+            &[("limit", "-1")][..],
+            &[("min_shared", "x")][..],
+            &[("min_shared", "-2")][..],
+        ] {
+            assert!(
+                parse_campaign_query(&params(bad)).is_err(),
+                "accepted {:?}",
+                bad
             );
         }
     }

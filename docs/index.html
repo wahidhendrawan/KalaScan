@@ -78,7 +78,7 @@ brew install kalascan</code></pre>
         <section id="use">
             <div class="wrap">
                 <h2>One command per question</h2>
-                <p class="sub">Every command prints a risk score from 0 to 100 and each finding with its file and line. Add <code>--format sarif</code>, <code>json</code>, <code>md</code> or <code>html</code> for a report, and <code>--fail-on-risk 70</code> to gate CI.</p>
+                <p class="sub">Every command prints a risk score from 0 to 100 and each finding with its file and line. Add <code>--format sarif</code>, <code>json</code>, <code>md</code>, <code>html</code> or <code>pdf</code> for a report (plus <code>sigma</code>, <code>suricata</code>, <code>kql</code>, <code>spl</code>, <code>eql</code> for SOC hunting), and <code>--fail-on-risk 70</code> to gate CI.</p>
                 <ul class="steps">
                     <li><p><strong>Is this package safe to add?</strong> Scans one exact version from npm, PyPI or crates.io.</p><pre><code>kalascan scan npm:express@4.17.1</code></pre></li>
                     <li><p><strong>What about everything my lockfile pins?</strong> Downloads and scans each locked dependency, highest risk first.</p><pre><code>kalascan deps .</code></pre></li>
@@ -114,11 +114,11 @@ brew install kalascan</code></pre>
                 <h2>Measured, not claimed</h2>
                 <p class="sub">The repository holds a labelled corpus and the harness that scores it. These are the current numbers at risk threshold 50.</p>
                 <div class="measure">
-                    <div class="glass"><b>639 of 883</b><span>malicious samples it had never seen, flagged (three independent datasets; PyPI 85%, npm 67%; 46% of the newest, dated August 2026 or later)</span></div>
-                    <div class="glass"><b>0 of 3,053</b><span>clean packages and extensions flagged, 2,826 of them drawn at random from npm, PyPI and Open VSX (before they were looked at, 19 of 2,584 random packages and 6 of 247 random extensions were flagged)</span></div>
-                    <div class="glass"><b>112 rules</b><span>built in, plus 208 opt-in secret patterns and YARA</span></div>
+                    <div class="glass"><b>725 of 1,109</b><span>malicious holdout samples flagged (65%; 644 of 876 packages and extensions, 74%; 62 of 131 published after the rules were written, 47%)</span></div>
+                    <div class="glass"><b>0 of 3,822</b><span>clean packages, extensions and AI agent skills scanned flagged (13 could not be fetched); at first contact, 19 of 2,584 random packages (0.7%), 21 of 542 random extensions (3.9%) and 6 of 487 skills (1.2%) were flagged before the fixes</span></div>
+                    <div class="glass"><b>116 rules</b><span>built in, plus 208 opt-in secret patterns, 3 built-in YARA rules and 2 GuardDog rules</span></div>
                 </div>
-                <p class="note">The 883 samples were never looked at while writing rules; counting the 626 that were, the total is 1,129 of 1,509. On the same 883 GuardDog 3.2.0 catches 608 and flags 133 of 453 clean packages. Among 2,584 random packages, 19 legitimate ones were flagged before rules were fixed (0.7%); among 247 random Open VSX extensions, 6 (2.4%). The method, the caveats and the samples that get through are written up in the <a href="https://github.com/wahidhendrawan/KalaScan/blob/main/eval/README.md">evaluation notes</a>. CI fails any change that makes a clean sample cross the threshold.</p>
+                <p class="note">The 1,109 scanned holdout samples were never used for tuning; with the 1,062 dev entries the corpus holds 2,182 malicious entries and 3,835 clean ones. On the 883 holdout samples GuardDog 3.2.0 catches 608 and flags 133 of 453 clean packages. Among 2,584 random packages, 19 legitimate ones were flagged before rules were fixed (0.7%); among 542 random Open VSX extensions, 21 (3.9%). The method, the caveats and the samples that get through are written up in the <a href="https://github.com/wahidhendrawan/KalaScan/blob/main/eval/README.md">evaluation notes</a>. CI fails any change that makes a clean sample cross the threshold and runs the inert evasion baseline.</p>
             </div>
         </section>
 

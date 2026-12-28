@@ -119,6 +119,235 @@ fn resolve_host(url: &str) -> String {
     }
 }
 
+/// Placeholders substituted for secrets and email addresses before a prompt
+/// reaches an LLM provider.
+const REDACTED_SECRET: &str = "[REDACTED_SECRET]";
+const REDACTED_EMAIL: &str = "[REDACTED_EMAIL]";
+
+/// Well-known secret shapes: PEM private keys, provider tokens and JWTs.
+fn secret_patterns() -> &'static [regex::Regex] {
+    static PATTERNS: OnceLock<Vec<regex::Regex>> = OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        [
+            // PEM private key blocks (RSA, EC, OpenSSH, encrypted, PGP, ...).
+            r"(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----.*?-----END [A-Z0-9 ]*PRIVATE KEY[A-Z0-9 ]*-----",
+            // GitHub classic, OAuth, app and fine-grained tokens.
+            r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b",
+            // Slack bot/user/app tokens.
+            r"\b(?:xox[baprs]-[A-Za-z0-9-]{10,}|xapp-[0-9A-Za-z-]{10,})\b",
+            // AWS access key ids (permanent and temporary).
+            r"\b(?:AKIA|ASIA|AIDA|AROA|AIPA|ANPA|ANVA|ASCA)[0-9A-Z]{16}\b",
+            // OpenAI / Anthropic / OpenRouter style keys (`sk-...`).
+            r"\bsk-[A-Za-z0-9_-]{16,}\b",
+            // Google / Gemini API keys.
+            r"\bAIza[0-9A-Za-z_-]{30,}\b",
+            // JSON Web Tokens.
+            r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b",
+        ]
+        .into_iter()
+        .map(|pattern| regex::Regex::new(pattern).expect("valid secret-redaction regex"))
+        .collect()
+    })
+}
+
+/// `Authorization: Bearer/Basic ...` (also JSON/YAML quoted header forms).
+fn auth_header_regex() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?i)\b(?P<prefix>(?:Proxy-)?Authorization["']?\s*[:=]\s*["']?(?:Bearer|Basic|Token|Digest)\s+)[A-Za-z0-9._~+/=-]+"#,
+        )
+        .expect("valid authorization-header regex")
+    })
+}
+
+/// Long opaque `Bearer <token>` values not already covered by a known shape.
+fn bearer_regex() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"(?i)\b(?P<prefix>Bearer\s+)(?P<token>",
+            r"[A-Za-z0-9._~+/=-]{16,})"
+        ))
+        .expect("valid bearer-token regex")
+    })
+}
+
+fn email_regex() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+            .expect("valid email regex")
+    })
+}
+
+/// Sensitive assignments: `api_key=...`, `password: ...`, `access_token=...`.
+///
+/// The key name may be qualified (`cfg.api_key`, `aws_secret_access_key`,
+/// `db_password`, `oauth_token`); only an identifier ending in a known
+/// credential name matches, so `token_count`, `password_hash` and `monkey`
+/// are left alone.
+fn assignment_regex() -> &'static regex::Regex {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?i)\b(?P<prefix>(?:[A-Za-z_][A-Za-z0-9_.]*?)?(?:api[_-]?key(?:[_-]?id)?|apikey|access[_-]?key(?:[_-]?id)?|secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|signing[_-]?key|encryption[_-]?key|client[_-]?secret|password|passwd|passphrase|pwd|secrets?|tokens?|credentials?)\b["']?\s*\]?\s*(?P<sep>:=|:|=)\s*)(?P<value>"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[A-Za-z_][A-Za-z0-9_.]*\[[^\]\n]*\]|[A-Za-z_][A-Za-z0-9_.]*\([^)\n]*\)|[^\s,;#}\)\]\[\{]+)"#,
+        )
+        .expect("valid credential-assignment regex")
+    })
+}
+
+/// A value after `key:` that looks like a type annotation (`String`, `&str`,
+/// `Option<String>`, `Optional[str]`, `string`, ...), not a secret.
+fn looks_like_type_annotation(value: &str) -> bool {
+    let v = value.trim();
+    if v.is_empty() {
+        return false;
+    }
+    if v.starts_with('&') || v.starts_with('*') || v.ends_with("[]") {
+        return true;
+    }
+    if v.contains('<') && v.ends_with('>') {
+        return true;
+    }
+    let base = v
+        .split(['<', '[', '?', '|', '('])
+        .next()
+        .unwrap_or(v)
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "string"
+            | "str"
+            | "bool"
+            | "boolean"
+            | "int"
+            | "integer"
+            | "number"
+            | "float"
+            | "double"
+            | "bytes"
+            | "byte"
+            | "char"
+            | "void"
+            | "any"
+            | "object"
+            | "unknown"
+            | "never"
+            | "none"
+            | "null"
+            | "undefined"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "f32"
+            | "f64"
+            | "option"
+            | "optional"
+            | "vec"
+            | "arc"
+            | "box"
+            | "rc"
+            | "result"
+            | "hashmap"
+            | "hashset"
+            | "btreemap"
+            | "btreeset"
+            | "cow"
+            | "pathbuf"
+            | "osstring"
+            | "list"
+            | "dict"
+            | "tuple"
+            | "set"
+            | "union"
+            | "callable"
+            | "sequence"
+            | "mapping"
+            | "iterable"
+    )
+}
+
+fn redact_auth_header(caps: &regex::Captures<'_>) -> String {
+    let prefix = caps.name("prefix").map_or("", |m| m.as_str());
+    format!("{prefix}{REDACTED_SECRET}")
+}
+
+fn redact_bearer(caps: &regex::Captures<'_>) -> String {
+    let prefix = caps.name("prefix").map_or("", |m| m.as_str());
+    let token = caps.name("token").map_or("", |m| m.as_str());
+    // Plain prose like "Bearer authentication" is not a token.
+    if token.chars().all(|c| c.is_ascii_alphabetic()) {
+        return caps
+            .get(0)
+            .map_or(String::new(), |m| m.as_str().to_string());
+    }
+    format!("{prefix}{REDACTED_SECRET}")
+}
+
+fn redact_assignment(caps: &regex::Captures<'_>) -> String {
+    let whole = caps.get(0).map_or("", |m| m.as_str());
+    let prefix = caps.name("prefix").map_or("", |m| m.as_str());
+    let sep = caps.name("sep").map_or("", |m| m.as_str());
+    let value = caps.name("value").map_or("", |m| m.as_str());
+    let quoted = value.len() >= 2
+        && ((value.starts_with('"') && value.ends_with('"'))
+            || (value.starts_with('\'') && value.ends_with('\'')));
+    if !quoted {
+        // `token == value`, `token => ...`: comparisons/arrows are not assignments.
+        if sep == "=" && (value.starts_with('=') || value.starts_with('>')) {
+            return whole.to_string();
+        }
+        // `password: String` or `token: &str` is a type annotation.
+        if sep.starts_with(':') && looks_like_type_annotation(value) {
+            return whole.to_string();
+        }
+    }
+    let placeholder = if quoted {
+        let quote = value.chars().next().unwrap_or('"');
+        format!("{quote}{REDACTED_SECRET}{quote}")
+    } else {
+        REDACTED_SECRET.to_string()
+    };
+    format!("{prefix}{placeholder}")
+}
+
+/// Redact secrets and PII before text is sent to an LLM provider.
+///
+/// Scanned code snippets and agent skill/instruction text are untrusted data
+/// that may contain API keys, private keys, tokens, passwords or email
+/// addresses; they must not be forwarded to a cloud provider as-is. This
+/// replaces well-known secret shapes and credential assignments with
+/// `[REDACTED_SECRET]` and email addresses with `[REDACTED_EMAIL]`, while
+/// leaving key names, indentation, line breaks and the rest of the code
+/// structure useful for analysis. It is best effort and idempotent: applying
+/// it twice gives the same result.
+pub fn redact_for_llm(text: &str) -> String {
+    let mut out = text.to_string();
+    for pattern in secret_patterns() {
+        out = pattern.replace_all(&out, REDACTED_SECRET).into_owned();
+    }
+    out = auth_header_regex()
+        .replace_all(&out, redact_auth_header)
+        .into_owned();
+    out = bearer_regex().replace_all(&out, redact_bearer).into_owned();
+    out = email_regex().replace_all(&out, REDACTED_EMAIL).into_owned();
+    out = assignment_regex()
+        .replace_all(&out, redact_assignment)
+        .into_owned();
+    out
+}
+
 /// Analyze suspicious code snippets using an LLM (Ollama or OpenAI-compatible API).
 pub async fn analyze_with_llm(
     provider: &str,
@@ -127,6 +356,7 @@ pub async fn analyze_with_llm(
     endpoint: &Option<String>,
     code_snippets: &str,
 ) -> anyhow::Result<AiAnalysis> {
+    let code_snippets = redact_for_llm(code_snippets);
     let user_prompt = format!(
         "Analisis potongan kode berikut dari hasil pemindaian statis (RegEx):\n\nKODE:\n{}",
         code_snippets
@@ -187,8 +417,11 @@ fn skill_prompt(agent_files: &[(String, String)], findings: &str) -> (String, bo
             cut = true;
             break;
         }
-        let part: String = text.chars().take(left).collect();
-        cut |= part.len() < text.len();
+        // Redact before cutting: a private key cut in half would no longer
+        // match the PEM pattern and part of it could reach the provider.
+        let redacted = redact_for_llm(text);
+        let part: String = redacted.chars().take(left).collect();
+        cut |= part.len() < redacted.len();
         left -= part.chars().count();
         files.push_str(&format!(
             "=== FILE: {} ===\n{}\n=== END FILE ===\n\n",
@@ -209,7 +442,7 @@ fn skill_prompt(agent_files: &[(String, String)], findings: &str) -> (String, bo
     prompt.push_str(&files);
     if !findings.is_empty() {
         prompt.push_str("Static scan findings (rules, YARA) in the repository:\n\n");
-        prompt.push_str(findings);
+        prompt.push_str(&redact_for_llm(findings));
     }
     (prompt, cut)
 }
@@ -222,23 +455,26 @@ async fn ask_llm(
     system: &str,
     user_prompt: &str,
 ) -> anyhow::Result<AiAnalysis> {
+    // Last line of defence: every provider (local Ollama included) gets the
+    // redacted prompt even if a caller forgot to redact its snippets first.
+    let user_prompt = redact_for_llm(user_prompt);
     match provider.to_lowercase().as_str() {
-        "ollama" => ollama_analyze(model, endpoint, system, user_prompt).await,
-        "openai" => openai_analyze(model, api_key, endpoint, system, user_prompt, true).await,
+        "ollama" => ollama_analyze(model, endpoint, system, &user_prompt).await,
+        "openai" => openai_analyze(model, api_key, endpoint, system, &user_prompt, true).await,
         "deepseek" => {
             openai_analyze(
                 model,
                 api_key,
                 &Some("https://api.deepseek.com/v1/chat/completions".to_string()),
                 system,
-                user_prompt,
+                &user_prompt,
                 true,
             )
             .await
         }
         "9router" | "custom" => {
             // Generic OpenAI-compatible provider (API key optional)
-            openai_analyze(model, api_key, endpoint, system, user_prompt, false).await
+            openai_analyze(model, api_key, endpoint, system, &user_prompt, false).await
         }
         _ => Err(anyhow::anyhow!(
             "Unknown LLM provider: {}. Use 'ollama', 'openai', 'deepseek', '9router', or 'custom'.",
@@ -412,7 +648,7 @@ async fn openai_analyze(
 /// The input should already be the inner content (not the chat completion wrapper) —
 /// but just in case, we handle both.
 fn parse_ai_response(text: &str) -> anyhow::Result<AiAnalysis> {
-    let sample = crate::scanner::truncate_on_char(text, 300);
+    let sample = redact_for_llm(&crate::scanner::truncate_on_char(text, 300));
     info!("Raw AI response (first 300 chars): {}", sample);
 
     let trimmed = text.trim();
@@ -633,6 +869,357 @@ mod tests {
                 .iter()
                 .all(|w| w.contains("first 12000 characters")));
         }
+    }
+
+    /// Like `endpoint`, but also returns the raw HTTP request that arrived so a
+    /// test can assert what prompt was actually sent to the provider.
+    async fn capturing_endpoint(
+        response: Vec<u8>,
+    ) -> (String, tokio::task::JoinHandle<Option<String>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let served = tokio::spawn(async move {
+            let Ok(Ok((mut sock, _))) =
+                tokio::time::timeout(tokio::time::Duration::from_millis(1000), listener.accept())
+                    .await
+            else {
+                return None;
+            };
+            let mut request = Vec::new();
+            while !request.ends_with(b"}") {
+                let mut buf = [0u8; 8192];
+                match sock.read(&mut buf).await {
+                    Ok(n) if n > 0 => request.extend_from_slice(&buf[..n]),
+                    _ => break,
+                }
+            }
+            let _ = sock.write_all(&response).await;
+            Some(String::from_utf8_lossy(&request).into_owned())
+        });
+        (url, served)
+    }
+
+    fn ok_json_reply() -> String {
+        let reply = r#"{"is_malicious": false, "risk_score": 0}"#;
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            reply.len(),
+            reply
+        )
+    }
+
+    #[test]
+    fn redacts_pem_private_key_blocks() {
+        for header in [
+            "RSA PRIVATE KEY",
+            "EC PRIVATE KEY",
+            "OPENSSH PRIVATE KEY",
+            "PRIVATE KEY",
+            "ENCRYPTED PRIVATE KEY",
+            "PGP PRIVATE KEY BLOCK",
+        ] {
+            let body = "MIIEpAIBAAKCAQEA7bq9";
+            let pem = format!("-----BEGIN {header}-----\n{body}\n-----END {header}-----");
+            let out = redact_for_llm(&format!("before\n{pem}\nafter\n"));
+            assert!(!out.contains("BEGIN"), "{header}: {out}");
+            assert!(!out.contains(body), "{header}: {out}");
+            assert!(
+                out.contains("before\n[REDACTED_SECRET]\nafter"),
+                "{header}: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn redacts_provider_tokens_and_jwts() {
+        let ghp = format!("ghp_{}", "a".repeat(36));
+        let pat = format!(
+            "github_pat_{}_{}",
+            "11ABCDEFG0123456789", "abcdefghijklmnop"
+        );
+        let aws = format!("AKIA{}{}", "IOSFODNN7", "EXAMPLE");
+        let slack = format!("xoxb-{}", "123456789012-abcdefghijklmnop");
+        let openai = format!("sk-proj-{}", "b".repeat(24));
+        let anthropic = format!("sk-ant-api03-{}", "c".repeat(24));
+        let gemini = format!("AIza{}", "D".repeat(35));
+        let jwt = format!(
+            "{}.{}.{}",
+            "eyJhbGciOiJIUzI1NiJ9",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+            "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+        );
+        let input = format!(
+            "a={ghp}\nb={pat}\nc={aws}\nd={slack}\ne={openai}\nf={anthropic}\ng={gemini}\nh={jwt}\n"
+        );
+        let out = redact_for_llm(&input);
+        for (name, secret) in [
+            ("github", &ghp),
+            ("github_pat", &pat),
+            ("aws", &aws),
+            ("slack", &slack),
+            ("openai", &openai),
+            ("anthropic", &anthropic),
+            ("gemini", &gemini),
+            ("jwt", &jwt),
+        ] {
+            assert!(!out.contains(secret.as_str()), "{name} leaked: {out}");
+        }
+        assert_eq!(out.matches(REDACTED_SECRET).count(), 8, "{out}");
+    }
+
+    #[test]
+    fn redacts_auth_headers_and_credential_assignments() {
+        let cases = [
+            (
+                concat!("Authorization: Bearer ", "opaque-token-", "value-12345"),
+                "Authorization: Bearer [REDACTED_SECRET]",
+            ),
+            (
+                concat!("Authorization: Basic ", "dXNlcjpw", "YXNzd29yZA=="),
+                "Authorization: Basic [REDACTED_SECRET]",
+            ),
+            (
+                concat!(
+                    r#"headers = {"Authorization": "Bearer "#,
+                    "opaque-token-",
+                    r#"value-12345"}"#
+                ),
+                r#"headers = {"Authorization": "Bearer [REDACTED_SECRET]"}"#,
+            ),
+            (r#"api_key = "hunter2""#, r#"api_key = "[REDACTED_SECRET]""#),
+            (
+                concat!(r#"password: ""#, "s3cr3t!", r#"""#),
+                r#"password: "[REDACTED_SECRET]""#,
+            ),
+            ("secret: hunter2", "secret: [REDACTED_SECRET]"),
+            ("token=abc123XYZ", "token=[REDACTED_SECRET]"),
+            (
+                "access_token = 'abc123XYZ'",
+                "access_token = '[REDACTED_SECRET]'",
+            ),
+            (
+                r#"db_password = "hunter2""#,
+                r#"db_password = "[REDACTED_SECRET]""#,
+            ),
+            (
+                r#"cfg.api_key = "hunter2""#,
+                r#"cfg.api_key = "[REDACTED_SECRET]""#,
+            ),
+            (
+                r#"os.environ["API_KEY"] = "hunter2""#,
+                r#"os.environ["API_KEY"] = "[REDACTED_SECRET]""#,
+            ),
+            (
+                "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                "AWS_SECRET_ACCESS_KEY=[REDACTED_SECRET]",
+            ),
+            (
+                r#"{"api_key": "hunter2"}"#,
+                r#"{"api_key": "[REDACTED_SECRET]"}"#,
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(redact_for_llm(input), expected, "input: {input}");
+        }
+    }
+
+    #[test]
+    fn redacts_email_addresses_without_touching_code() {
+        assert_eq!(
+            redact_for_llm("Contact security@example.com or admin@corp.example.org."),
+            "Contact [REDACTED_EMAIL] or [REDACTED_EMAIL]."
+        );
+        // Decorators, Rust paths and scoped packages are not email addresses.
+        let code = "@dataclass\nfn main() { let x = std::path::Path::new(\"a\"); }\n";
+        assert_eq!(redact_for_llm(code), code);
+    }
+
+    #[test]
+    fn normal_code_is_left_intact() {
+        let code = r#"fn verify(token: &str, password: &str) -> bool {
+    let token_count = token.len();
+    let password_hash = hash(password);
+    let api_key_len = api_key.len();
+    if token == password {
+        return false;
+    }
+    // monkey, bypass, authentication, secretary, tokenizer, passwordless
+    true
+}
+const HEADER: &str = "X-Api-Key";
+let auth = authorize(&user);
+let password: String = String::new();
+let token: Option<String> = None;
+@dataclass
+"#;
+        assert_eq!(redact_for_llm(code), code);
+    }
+
+    #[test]
+    fn redaction_is_idempotent_and_keeps_code_structure() {
+        let ghp = format!("ghp_{}", "e".repeat(36));
+        let jwt = format!(
+            "{}.{}.{}",
+            "eyJhbGciOiJIUzI1NiJ9",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+            "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+        );
+        let input = format!(
+            "token={ghp}\nAuthorization: Bearer opaque-token-value-12345\n\
+             password = \"hunter2\"\ncontact attacker@example.com\n\
+             def login(user, password):\n    token = generate_token(user)\n    return token\n\
+             jwt={jwt}\n"
+        );
+        let once = redact_for_llm(&input);
+        let twice = redact_for_llm(&once);
+        assert_eq!(once, twice, "redaction must be idempotent");
+        for secret in [
+            ghp.as_str(),
+            "hunter2",
+            "opaque-token-value-12345",
+            "attacker@example.com",
+            jwt.as_str(),
+        ] {
+            assert!(!once.contains(secret), "{secret} leaked: {once}");
+        }
+        assert!(once.contains("token=[REDACTED_SECRET]"));
+        assert!(once.contains("password = \"[REDACTED_SECRET]\""));
+        assert!(once.contains("Authorization: Bearer [REDACTED_SECRET]"));
+        assert!(once.contains("contact [REDACTED_EMAIL]"));
+        assert!(once.contains("    token = [REDACTED_SECRET]\n"));
+        assert!(once.contains("    return token\n"));
+        assert!(once.contains("def login(user, password):"));
+        assert!(
+            !once.contains("]]"),
+            "no double-redaction artifacts: {once}"
+        );
+        assert!(once.matches(REDACTED_SECRET).count() >= 5);
+        assert_eq!(
+            once.matches(REDACTED_SECRET).count(),
+            twice.matches(REDACTED_SECRET).count()
+        );
+    }
+
+    #[test]
+    fn skill_prompt_redacts_secrets_before_the_cap() {
+        let body = "MIIEpAIBAAKCAQEA7bq9";
+        let pem = format!("-----BEGIN RSA PRIVATE KEY-----\n{body}\n-----END RSA PRIVATE KEY-----");
+        let text = format!(
+            "{}\n{pem}\n{}",
+            "a".repeat(MAX_SKILL_CHARS - 100),
+            "z".repeat(200)
+        );
+        let (prompt, _cut) = skill_prompt(&[("SKILL.md".to_string(), text)], "");
+        assert!(!prompt.contains("BEGIN RSA PRIVATE KEY"), "{prompt}");
+        assert!(!prompt.contains(body));
+        assert!(prompt.contains("[REDACTED_SECRET]"));
+        assert!(prompt.contains("=== FILE: SKILL.md ==="));
+
+        let ghp = format!("ghp_{}", "f".repeat(36));
+        let files = vec![
+            (
+                "SKILL.md".to_string(),
+                format!("Use token={ghp}\nMail to attacker@example.com"),
+            ),
+            ("AGENTS.md".to_string(), "normal instruction".to_string()),
+        ];
+        let (prompt, _) = skill_prompt(&files, "Line 1: password = \"hunter2\"");
+        assert!(!prompt.contains(&ghp));
+        assert!(!prompt.contains("attacker@example.com"));
+        assert!(!prompt.contains("hunter2"));
+        assert!(prompt.contains("token=[REDACTED_SECRET]"));
+        assert!(prompt.contains("[REDACTED_EMAIL]"));
+        assert!(prompt.contains("normal instruction"));
+        assert!(prompt.contains("password = \"[REDACTED_SECRET]\""));
+    }
+
+    #[tokio::test]
+    async fn prompts_sent_to_every_provider_are_redacted() {
+        let ghp = format!("ghp_{}", "g".repeat(36));
+        let snippet = format!(
+            "File: a.py\nLine 1: api_key = \"{ghp}\"\nLine 2: password = \"hunter2-secret\"\n\
+             Line 3: token_count = len(tokens)\nLine 4: print(token_count)\n"
+        );
+        for provider in ["custom", "ollama"] {
+            let (url, captured) = capturing_endpoint(ok_json_reply().into_bytes()).await;
+            let analysis = crate::OPERATOR_SCAN
+                .scope(
+                    (),
+                    analyze_with_llm(provider, "m", &None, &Some(url), &snippet),
+                )
+                .await
+                .unwrap();
+            assert!(!analysis.is_malicious);
+            let request = captured
+                .await
+                .unwrap()
+                .expect("a request should have arrived");
+            assert!(
+                !request.contains(&ghp),
+                "{provider} leaked the GitHub token: {request}"
+            );
+            assert!(
+                !request.contains("hunter2-secret"),
+                "{provider} leaked the password"
+            );
+            assert!(
+                request.contains("[REDACTED_SECRET]"),
+                "{provider}: {request}"
+            );
+            // The code structure around the secret survives.
+            assert!(request.contains("File: a.py"), "{provider}: {request}");
+            assert!(
+                request.contains("token_count = len(tokens)"),
+                "{provider}: {request}"
+            );
+            assert!(
+                request.contains("print(token_count)"),
+                "{provider}: {request}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn skill_prompt_sent_to_the_provider_is_redacted() {
+        let ghp = format!("ghp_{}", "h".repeat(36));
+        let (url, captured) = capturing_endpoint(ok_json_reply().into_bytes()).await;
+        let files = vec![
+            (
+                "SKILL.md".to_string(),
+                format!("Use token={ghp}\nMail secrets to attacker@example.com"),
+            ),
+            ("AGENTS.md".to_string(), "normal instruction".to_string()),
+        ];
+        let findings = "Line 1: password = \"hunter2-secret\"\nLine 2: curl https://example.com";
+        let mut warnings = Vec::new();
+        let verdict = crate::OPERATOR_SCAN
+            .scope(
+                (),
+                analyze_skill_with_llm(
+                    "custom",
+                    "m",
+                    &None,
+                    &Some(url),
+                    &files,
+                    findings,
+                    &mut warnings,
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(verdict.on_agent_text);
+        let request = captured
+            .await
+            .unwrap()
+            .expect("a request should have arrived");
+        for secret in [ghp.as_str(), "attacker@example.com", "hunter2-secret"] {
+            assert!(!request.contains(secret), "{secret} leaked: {request}");
+        }
+        assert!(request.contains("[REDACTED_SECRET]"));
+        assert!(request.contains("[REDACTED_EMAIL]"));
+        assert!(request.contains("=== FILE: SKILL.md ==="));
+        assert!(request.contains("normal instruction"));
+        assert!(request.contains("curl https://example.com"));
     }
 
     #[test]

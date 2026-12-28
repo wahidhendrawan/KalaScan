@@ -18,7 +18,14 @@ if str(GATEWAY_ROOT) not in sys.path:
 if str(TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(TESTS_DIR))
 
-from mcp_client import FAKE_SERVER, GatewayClient, run_cli  # noqa: E402
+from mcp_client import (  # noqa: E402
+    ALLOW_UNSIGNED_ENV,
+    APPROVAL_KEY_ENV,
+    FAKE_SERVER,
+    TEST_APPROVAL_KEY,
+    GatewayClient,
+    run_cli,
+)
 
 TEST_TOOLS: dict[str, dict[str, Any]] = {
     "echo": {"tier": "read"},

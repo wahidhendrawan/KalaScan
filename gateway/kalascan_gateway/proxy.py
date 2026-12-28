@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from typing import Any, BinaryIO
 
 from . import __version__
-from .approval import ApprovalError, ApprovalManager
+from .approval import DEFAULT_KEY_ENV, ApprovalError, ApprovalManager
 from .audit import AuditError, AuditLog
 from .config import ServerSpec
 from .injection import Detector, group_by_tool
@@ -149,6 +149,7 @@ class Gateway:
                 command_arg_count=max(0, len(self.spec.command) - 1),
                 cwd=self.spec.cwd,
                 policy=self.policy.describe(),
+                approval_signing=self.approval.signing_mode,
                 gateway_version=__version__,
                 pid=os.getpid(),
             )
@@ -172,6 +173,12 @@ class Gateway:
         return 130 if reason == "interrupted" else 0
 
     def _start_upstream(self) -> None:
+        key = self.approval.key
+        if key and any(key in part for part in self.spec.command):
+            raise GatewayError(
+                "the approval signing key value appears in the upstream server command "
+                "arguments; do not pass the approval key to the upstream MCP server"
+            )
         try:
             self._proc = subprocess.Popen(
                 self.spec.command,
@@ -179,13 +186,40 @@ class Gateway:
                 stdout=subprocess.PIPE,
                 stderr=None,
                 cwd=self.spec.cwd,
-                env=self.spec.env,
+                env=self._upstream_env(),
                 close_fds=(os.name != "nt"),
             )
         except (OSError, ValueError) as exc:
             raise GatewayError(
                 f"cannot start MCP server {self.spec.name!r} ({self.spec.command[0]}): {exc}"
             ) from exc
+
+    def _upstream_env(self) -> dict[str, str]:
+        """The child server's environment: the approval key is never passed on.
+
+        ``spec.env`` is built from the gateway's own environment (plus the
+        config or ``--env`` overrides), so without this the upstream MCP
+        server would inherit ``KALASCAN_GATEWAY_APPROVAL_KEY``. The key is for
+        the gateway and the operator CLI only; strip both the configured key
+        variable and the default name before spawning the child, and drop any
+        other variable whose value contains the key (a config placeholder such
+        as ``${KALASCAN_GATEWAY_APPROVAL_KEY}`` would otherwise expand into it).
+        """
+
+        env = dict(self.spec.env)
+        for name in {DEFAULT_KEY_ENV, self.approval.key_env}:
+            env.pop(name, None)
+        key = self.approval.key
+        if key:
+            for name, value in list(env.items()):
+                if key in value:
+                    env.pop(name)
+                    self.log.warning(
+                        "dropping upstream environment variable %s: its value contains the "
+                        "approval signing key",
+                        name,
+                    )
+        return env
 
     def _teardown(self, reason: str) -> None:
         self._closing.set()

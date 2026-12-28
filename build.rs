@@ -17,9 +17,14 @@ const MODULES: &[&str] = &[
     "entropy",
     "iocs",
     "triage",
+    "artifact_deep",
     "cve",
+    "ecosystems",
     "yara_engine",
     "zipslip",
+    "attack",
+    "taxonomy",
+    "agent_audit",
 ];
 
 /// Every rule file under `dir`, sorted; the generator scripts are not rules.

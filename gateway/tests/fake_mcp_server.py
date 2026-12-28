@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from typing import Any
@@ -299,8 +300,15 @@ class FakeServer:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Fake MCP stdio server for gateway tests")
     parser.add_argument("--call-log", help="JSONL file to append tool calls and client responses to")
+    parser.add_argument(
+        "--env-log",
+        help="write the environment this server was started with to a JSON file, then keep serving",
+    )
     parser.add_argument("--server-request", action="store_true", help="send a roots/list request on initialized")
     args = parser.parse_args(argv)
+    if args.env_log:
+        with open(args.env_log, "w", encoding="utf-8") as handle:
+            json.dump(dict(os.environ), handle, ensure_ascii=False, sort_keys=True)
     server = FakeServer(call_log=args.call_log, server_request=args.server_request)
     for line in sys.stdin:
         if not line.strip():

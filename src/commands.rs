@@ -2,7 +2,7 @@
 //! `deps`, `installed`, `agent`, `diff`, `rules`, and the text report.
 
 use crate::*;
-use cli::UserAction;
+use cli::{AuditAction, UserAction};
 use std::sync::Arc;
 
 pub(crate) fn run_user_command(action: UserAction) -> anyhow::Result<()> {
@@ -63,6 +63,45 @@ pub(crate) fn run_user_command(action: UserAction) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `kalascan campaigns`: correlate completed scans in the history database.
+pub(crate) fn run_campaigns_command(
+    limit: u32,
+    min_shared: usize,
+    format: &str,
+) -> anyhow::Result<()> {
+    let format_lower = format.to_lowercase();
+    if !matches!(format_lower.as_str(), "text" | "json") {
+        anyhow::bail!("format must be one of: text, json");
+    }
+    db::init_db()?;
+    let report = campaign::build_campaigns_from_db(limit, min_shared)?;
+    if format_lower == "json" {
+        println!("{}", campaign::to_json(&report)?);
+    } else {
+        print!("{}", campaign::format_text(&report));
+    }
+    Ok(())
+}
+
+/// `kalascan audit verify`: recompute the audit hash chain and exit 1 when a
+/// row no longer verifies (the existing audit rows are never modified).
+pub(crate) fn run_audit_command(action: AuditAction) -> anyhow::Result<()> {
+    match action {
+        AuditAction::Verify => {
+            db::init_db()?;
+            let status = db::verify_audit_chain()?;
+            println!("{}", status.summary());
+            if let Some(head) = &status.head_hash {
+                println!("head hash: {}", head);
+            }
+            if !status.ok {
+                std::process::exit(1);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn run_sbom_command(
     path: &std::path::Path,
     output: Option<&std::path::Path>,
@@ -70,7 +109,7 @@ pub(crate) fn run_sbom_command(
     if !path.is_dir() {
         anyhow::bail!("{} is not a directory", path.display());
     }
-    let packages = cve::locked_packages(path, cve::extract_manifest_packages(path));
+    let packages = cve::sbom_packages(path);
     let sbom = export::export_cyclonedx(&packages, path);
     match output {
         Some(out) => {
@@ -1590,27 +1629,48 @@ pub(crate) async fn run_cli_scan(
         );
     }
 
-    let output_content = match format.to_lowercase().as_str() {
-        "json" => serde_json::to_string_pretty(&result)?,
-        "md" | "markdown" => export::export_markdown(&result),
-        "html" => export::export_html(&result),
-        "sarif" => export::export_sarif(&result),
-        "csv" => export::export_csv(&result),
-        "junit" | "junit.xml" => export::export_junit(&result),
-        "github" => export::export_github(&result),
-        "stix" => export::export_stix(&result)?,
-        "osv" => export::export_osv(&result)?,
-        _ => format_cli_text(&result),
+    let format_lower = format.to_lowercase();
+    // PDF is a binary report: it goes to the file or stdout as raw bytes,
+    // without a UTF-8 round trip or an added newline.
+    let is_pdf = format_lower == "pdf";
+    let output_bytes = if is_pdf {
+        export::export_pdf(&result)
+    } else {
+        let content = match format_lower.as_str() {
+            "json" => serde_json::to_string_pretty(&result)?,
+            "md" | "markdown" => export::export_markdown(&result),
+            "html" => export::export_html(&result),
+            "sarif" => export::export_sarif(&result),
+            "csv" => export::export_csv(&result),
+            "junit" | "junit.xml" => export::export_junit(&result),
+            "github" => export::export_github(&result),
+            "stix" => export::export_stix(&result)?,
+            "osv" => export::export_osv(&result)?,
+            "sigma" => export::export_sigma(&result),
+            "suricata" => export::export_suricata(&result),
+            "kql" => export::export_kql(&result),
+            "spl" => export::export_spl(&result),
+            "eql" => export::export_eql(&result),
+            _ => format_cli_text(&result),
+        };
+        content.into_bytes()
     };
 
     if let Some(out_path) = output {
-        std::fs::write(&out_path, &output_content)?;
+        std::fs::write(&out_path, &output_bytes)?;
         println!("Report successfully saved to: {:?}", out_path);
         // The report went to the file: the outcome is said here, for a CI
         // log and the job summary the GitHub Action writes.
         println!("{}", outcome_line(&result));
+    } else if is_pdf {
+        use std::io::Write as _;
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(&output_bytes)?;
+        stdout.flush()?;
     } else {
-        println!("{}", output_content);
+        // Every other format is UTF-8 text; `String::from_utf8_lossy` keeps
+        // this infallible if that ever stops being true.
+        println!("{}", String::from_utf8_lossy(&output_bytes));
     }
 
     if let Some(threshold) = fail_on_risk {

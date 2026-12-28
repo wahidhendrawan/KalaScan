@@ -1,4 +1,4 @@
-# KalaScan Runtime MCP Gateway (prototype)
+# KalaScan Runtime MCP Gateway (alpha prototype)
 
 A stdio proxy between an MCP client (the AI agent) and one MCP server. Every
 `tools/list` descriptor and `tools/call` argument/result passes through it, so
@@ -12,7 +12,10 @@ server that is already configured and enforces a policy on the live
 connection. It is a Python component (`gateway/`, Python >= 3.10, standard
 library only at runtime); the rest of KalaScan remains a single Rust binary.
 The gateway is a prototype: read [Limits and threat model](#limits-and-threat-model)
-before relying on it.
+before relying on it. **Status: alpha.** Interfaces, policy defaults and approval
+handling may change, the gateway is not production-hardened, and it has not
+been through an independent security review. Treat it as one layer of defence
+next to the upstream server's own policy, not as a sandbox.
 
 ## What it does
 
@@ -30,8 +33,10 @@ before relying on it.
 - **Gates risky tools on an operator.** An `approval` call never reaches the
   upstream server until a human runs `kalascan-gateway approve` in a separate
   terminal. Approval is bound to the exact server/tool/arguments digest, is
-  single-use, expires, and can be HMAC-signed. An LLM cannot approve through
-  tool arguments or a `confirm=true` flag.
+  single-use, expires, and is HMAC-SHA256 signed: the gateway refuses to start
+  in `wait` mode and `approve` refuses to write a decision without the shared
+  approval key. An LLM cannot approve through tool arguments or a
+  `confirm=true` flag.
 - **Audits.** One JSONL record per event (`tool_call`, `tool_result`,
   `tools_list`, `approval_request`, `approval_decision`, `prompt_injection`,
   ...), with arguments and result previews redacted, optional SHA-256 hash
@@ -71,8 +76,10 @@ before relying on it.
    forwarded.
 4. `approval` → the gateway writes a request, prints the request id to
    stderr, waits up to `approval.wait_seconds` and consumes a decision written
-   by the operator. Timeout, expiry, denial or cancellation all end the call
-   without forwarding it.
+   by the operator. The decision must carry a valid HMAC from the shared
+   approval key; unsigned, wrongly signed or tampered decisions are rejected.
+   Timeout, expiry, denial or cancellation all end the call without forwarding
+   it.
 5. `allow` (or an approved call) → a `tool_call` audit record is written
    **before** forwarding (so a failed audit write stops the call while
    `audit.fail_closed` is on), then the original request is forwarded
@@ -117,7 +124,22 @@ The example files in `gateway/examples/` wire the gateway in front of
 2. Install the gateway (`pip install -e gateway`) and adjust the absolute
    paths in `flare-vm-mcp.client.mcp.json`; copy that entry into your MCP
    client config (`.mcp.json`, `claude_desktop_config.json`, ...).
-3. When the agent calls an execute-tier tool, the client call blocks and the
+3. Set the approval signing key in the environment that launches the gateway
+   (for example the shell or MCP client that starts it) and in the operator's
+   terminal; the two values must match:
+
+   ```bash
+   export KALASCAN_GATEWAY_APPROVAL_KEY="$(openssl rand -hex 32)"
+   ```
+
+   The gateway refuses to start in `approval.mode: "wait"` when the key is
+   unset, and `approve` refuses to write a decision. Keep the key out of the
+   upstream server's config and out of the agent's environment; the gateway
+   strips `KALASCAN_GATEWAY_APPROVAL_KEY` (and the configured
+   `approval.key_env`) from the upstream child's environment, never logs it
+   and never writes it to the audit or approval files. See
+   [Approval (out of band)](#approval-out-of-band).
+4. When the agent calls an execute-tier tool, the client call blocks and the
    gateway logs:
 
    ```
@@ -125,7 +147,7 @@ The example files in `gateway/examples/` wire the gateway in front of
    tier=execute; operator: kalascan-gateway approve --dir /path/to/approvals apr-1a2b3c4d5e6f7a8b
    ```
 
-4. In a separate terminal:
+5. In a separate terminal (with the same key exported):
 
    ```bash
    kalascan-gateway approvals --dir /path/to/approvals
@@ -136,7 +158,7 @@ The example files in `gateway/examples/` wire the gateway in front of
    action digest and expiry, then asks `Approve this exact action? [y/N]`.
    `y`/`yes` allows, anything else records a denial; `--deny` skips the
    prompt. A decision can also carry `--reason "..."`.
-5. Verify the audit trail:
+6. Verify the audit trail:
 
    ```bash
    kalascan-gateway audit-verify /path/to/flare-audit.jsonl
@@ -163,6 +185,7 @@ and 6 `analyze` tools are allowed; all 18 `execute` tools — `run_command`,
 ### Guard any other stdio server
 
 ```bash
+export KALASCAN_GATEWAY_APPROVAL_KEY="$(openssl rand -hex 32)"   # same value in the approve shell
 kalascan-gateway run \
   --config ~/.config/my-mcp/mcp.json --server my-server \
   --preset generic \
@@ -173,8 +196,9 @@ kalascan-gateway run \
 
 `generic` requires approval for every tool; add `"allow": ["read_*"]` or
 `tools` entries in a policy overlay to let read-only tools through, or use
-`--preset default` and list every tool you want in the policy. A server can
-also be given directly:
+`--preset default` and list every tool you want in the policy. A policy with
+`approval.mode: "deny"` never shows a request to an operator, so it does not
+need a key. A server can also be given directly:
 
 ```bash
 kalascan-gateway run --preset generic \
@@ -242,11 +266,11 @@ accepts a preset JSON path.
 | `tier_risk` | `{tier: risk}`, e.g. `{"read": "low", "execute": "high"}` (audit only) |
 | `allow`, `deny` | arrays of tool-name globs |
 | `tools.<name>` | `{tier, action, note}`; `note` appears in the audit reason and on the approval screen |
-| `approval.mode` | `wait` (block for an operator) or `deny` (fail immediately) |
+| `approval.mode` | `wait` (block for an operator; requires the approval key) or `deny` (fail immediately, no key needed) |
 | `approval.ttl_seconds` | how long a request stays valid (default 120; flare preset 300) |
 | `approval.wait_seconds` | how long the gateway waits for a decision (default 45; flare preset 60) |
 | `approval.dir` | approval state directory, or `null` for `~/.kalascan-gateway/approvals` |
-| `approval.key_env` | environment variable holding the HMAC key (default `KALASCAN_GATEWAY_APPROVAL_KEY`) |
+| `approval.key_env` | environment variable holding the HMAC key (default `KALASCAN_GATEWAY_APPROVAL_KEY`); required when `approval.mode` is `wait` unless the unsigned escape hatch is on |
 | `audit.enabled` | write audit records (default `true`) |
 | `audit.path` | JSONL path, or `null` for `~/.kalascan-gateway/audit.jsonl` |
 | `audit.hash_chain` | add `prev_hash`/`hash` (default `true`) |
@@ -287,6 +311,58 @@ redacted preview and the digest; approving binds the exact call, so a
 different command, path or argument needs a new approval. The unredacted
 arguments are never written to the approval directory.
 
+### Approval key (required)
+
+Approval decisions are authenticated with HMAC-SHA256. Export the same key
+in the environment that launches the gateway and in the operator's
+terminal:
+
+```bash
+export KALASCAN_GATEWAY_APPROVAL_KEY="$(openssl rand -hex 32)"
+```
+
+To use another variable name, set `approval.key_env` in the policy (for
+example `MY_GATEWAY_APPROVAL_KEY`) and export that variable instead.
+
+- `kalascan-gateway run` refuses to start (exit 2) when `approval.mode` is
+  `wait` and no key is set.
+- `kalascan-gateway approve` refuses to write a decision (exit 2) without a
+  key, before it prompts.
+- The key is read from the environment only. It is never written to the
+  approval state, the audit log, stderr or error text, and the gateway
+  removes it (both `approval.key_env` and `KALASCAN_GATEWAY_APPROVAL_KEY`)
+  from the environment it passes to the upstream MCP server. Any other
+  upstream environment value that contains the key is dropped, and a
+  command line that embeds the key is refused before the server starts.
+- Do not copy the key into the upstream server's config or arguments
+  (including via `${KALASCAN_GATEWAY_APPROVAL_KEY}`) or pass it with
+  `--env`; the gateway strips or refuses those cases, but the key still does
+  not belong in the upstream server's config.
+- The key is a shared secret. Anyone who can read the gateway process
+  environment or the operator's shell can forge a decision. Prefer running
+  the gateway, the operator and the agent under different OS users or
+  containers, and keep the key in a secret manager rather than a committed
+  config.
+
+### Unsigned escape hatch (development only)
+
+For local demos and tests where no key is convenient, both commands accept
+an explicit opt-in:
+
+```bash
+kalascan-gateway run --allow-unsigned-approvals ...
+kalascan-gateway approve --allow-unsigned-approvals ...
+# or for both: export KALASCAN_GATEWAY_ALLOW_UNSIGNED_APPROVALS=1
+```
+
+The gateway logs a warning at startup and `approve` prints one; both name
+the escape hatch, and `gateway_start` records
+`approval_signing: "unsigned-allowed"`. With the hatch on, an unsigned
+decision file is accepted when no key is configured; if a key **is**
+configured, signatures are still mandatory. The hatch is off by default, is
+not a policy setting, and must not be used with a real server: any process
+that can write into the approval directory could approve a call.
+
 Security properties:
 
 - **Not from the model.** Approval is a file written by a separate CLI after
@@ -298,12 +374,14 @@ Security properties:
 - **Expiry.** A decision after `expires_ts`, or a wait past it, is refused.
 - **Exact action binding.** A decision whose `action_sha256` differs from
   the request is rejected and quarantined; the operator can decide again.
-- **HMAC (optional).** Set `KALASCAN_GATEWAY_APPROVAL_KEY` (or
-  `approval.key_env`) in both the gateway environment and the operator's
-  shell. Decisions are then signed with HMAC-SHA256 over every field except
-  `hmac`; unsigned or wrongly signed decisions are rejected and quarantined.
-  If the gateway has no key, a signed decision is rejected too (mismatched
-  configuration is not silently accepted).
+- **HMAC (required, fail-closed).** Every decision is signed with
+  HMAC-SHA256 over every field except `hmac`. Unsigned, wrongly signed,
+  tampered or expired decisions are rejected and quarantined; a keyless
+  gateway rejects every decision (and refuses to start in `wait` mode), and
+  a keyless operator cannot write one. A signed decision arriving at a
+  keyless gateway cannot be verified and is rejected too: mismatched
+  configuration is never silently accepted. The only exception is the loud
+  [unsigned escape hatch](#unsigned-escape-hatch-development-only).
 - **Cancellation.** A client `notifications/cancelled` for a call waiting on
   approval resolves it as cancelled; no response is sent for the cancelled
   request (JSON-RPC cancellation semantics) and the call is not forwarded.
@@ -423,7 +501,13 @@ JSON configs in the shapes KalaScan's static audit reads:
 from `--project-dir` (default: the config's directory); `${userHome}` from
 the home directory. An unset variable is an error. The server's `env` is
 merged over the gateway's environment and passed to the child; values are
-never logged. A relative `cwd` resolves against the config's directory.
+never logged. The approval key variables (`approval.key_env` and
+`KALASCAN_GATEWAY_APPROVAL_KEY`) are removed from that environment before
+the child starts, any value that contains the key (for example
+`"TOKEN": "${KALASCAN_GATEWAY_APPROVAL_KEY}"`) is dropped, and a command
+argument that embeds the key is refused. Do not re-add the key through a
+config value or `--env`. A relative `cwd` resolves against the config's
+directory.
 Disabled servers are skipped for auto-selection and refused when named.
 `--server` is optional when the config defines exactly one server.
 
@@ -439,27 +523,37 @@ kalascan-gateway run       [--config PATH] [--server NAME] [--project-dir PATH]
                            [--cwd PATH] [--name NAME]
                            [--preset NAME] [--policy PATH]
                            [--audit PATH] [--approval-dir PATH]
-                           [--approval-wait SECONDS] [--approval-ttl SECONDS] [-v]
+                           [--approval-wait SECONDS] [--approval-ttl SECONDS]
+                           [--allow-unsigned-approvals] [-v]
 kalascan-gateway approvals [--dir PATH] [--json]
-kalascan-gateway approve   REQUEST_ID [--dir PATH] [--key-env NAME] [--reason TEXT] [--deny]
+kalascan-gateway approve   REQUEST_ID [--dir PATH] [--key-env NAME] [--reason TEXT]
+                           [--deny] [--allow-unsigned-approvals]
 kalascan-gateway audit-verify PATH [--json]
 ```
 
 `run` writes JSON-RPC only to stdout; logs, warnings, errors and the operator
 request hint go to stderr (`-v` adds detail). Defaults for `--audit` and
 `--approval-dir` are under `~/.kalascan-gateway/` (override the base with
-`KALASCAN_GATEWAY_STATE_DIR`).
+`KALASCAN_GATEWAY_STATE_DIR`). `run` and `approve` read the approval key
+from `KALASCAN_GATEWAY_APPROVAL_KEY` (or `--key-env NAME`); without it `run`
+exits 2 in `wait` mode and `approve` refuses to record a decision. The
+`--allow-unsigned-approvals` flag (or
+`KALASCAN_GATEWAY_ALLOW_UNSIGNED_APPROVALS=1`) is the warned,
+development-only exception. `approvals` only lists pending requests and does
+not need the key.
 
 ## Tests and CI
 
 `gateway/tests/` drives a fake MCP server subprocess for the end-to-end
 flows: initialize, list, allow/deny, approval allow/deny/timeout/cancel,
-replay, forged and tampered decisions, HMAC, redaction, truncation, message
-limits, prompt-injection flag/block on descriptors and results, audit
-fail-closed, config-file launch, and the bidirectional protocol bridge
-(notifications and a server→client `roots/list` request). Unit tests cover
-config parsing, policy precedence/validation, redaction, injection
-signatures, the audit hash chain and the approval state machine.
+replay, forged/tampered/unsigned/wrong-key decisions, fail-closed start and
+`approve` without a key, the warned unsigned escape hatch, approval-key
+non-disclosure (upstream env, audit, state files, stderr), redaction,
+truncation, message limits, prompt-injection flag/block on descriptors and
+results, audit fail-closed, config-file launch, and the bidirectional
+protocol bridge (notifications and a server→client `roots/list` request).
+Unit tests cover config parsing, policy precedence/validation, redaction,
+injection signatures, the audit hash chain and the approval state machine.
 
 ```bash
 python3 -m venv gateway/.venv
@@ -476,16 +570,33 @@ What the gateway is meant to stop: a prompt-injected model calling a risky
 tool over this MCP connection without a human decision, calling a tool the
 policy denies, or silently consuming injection text in a descriptor/result.
 The operator is assumed to be a human at a terminal (or an automation that
-the operator controls), and the agent is assumed not to have arbitrary shell
-or file-write access on the gateway host.
+the operator controls), and the agent is assumed not to know the approval
+key. The approval flow is fail-closed: an agent that can write files on the
+gateway host still cannot approve a call without the key. An agent that can
+read the gateway process environment, the operator's shell or the approval
+key's secret store can forge decisions; run the gateway and operator under a
+different OS user or container from the agent.
 
 It does **not** protect against:
 
 - **An agent with host shell/file access.** Such an agent can run
   `kalascan-gateway approve`, write a decision file, or edit the audit log.
-  Use HMAC with a key the agent's environment does not contain, and ideally
-  run the gateway and operator under a different OS user or container; the
-  human approval step still means the agent alone cannot answer the prompt.
+  Without the approval key its unsigned/wrongly signed decisions are
+  rejected, but if it can read the gateway's environment or the operator's
+  shell it has the key and can forge one. It can also enable
+  `--allow-unsigned-approvals` on a gateway it launches, rewrite an audit
+  file it can write, or call `approve` if it has the key. Keep the key out of
+  the agent's environment, run the gateway/operator under a different OS
+  user or container, and never enable the escape hatch for real work.
+- **The unsigned escape hatch.** `--allow-unsigned-approvals` /
+  `KALASCAN_GATEWAY_ALLOW_UNSIGNED_APPROVALS=1` removes the cryptographic
+  check; any process that can write into the approval directory can then
+  approve a call. It exists for local tests/demos only and prints a warning.
+- **Approval-key theft or leakage.** The key is a single shared secret read
+  from the environment. Same-user processes can read `/proc/<pid>/environ`;
+  the gateway strips the key variables from the upstream child's
+  environment, but cannot stop an operator from explicitly putting the key
+  value into an upstream config/argument or a policy file.
 - **A malicious or compromised upstream server.** The gateway does not
   sandbox the server; it runs with the caller's privileges and can still do
   whatever its own code does. Policy and approval only decide whether a call
@@ -509,6 +620,25 @@ It does **not** protect against:
 
 Other prototype limits:
 
+- **Alpha status.** This is a prototype/alpha component, not a
+  production-hardened security boundary; there has been no independent
+  security review of the gateway or its approval implementation. Re-evaluate
+  the threat model for your deployment before relying on it.
+- **One shared approval key.** There is one HMAC key (per `approval.key_env`),
+  with no key id, rotation procedure, revocation list or per-operator key;
+  rotating the key requires restarting the gateway and using the new value
+  in the operator shell. Decisions bind the request id, exact action digest
+  and expiry, but carry no separate nonce beyond the request id.
+- **Key in the process environment.** The key is read from an environment
+  variable (`approval.key_env`). Processes running as the same OS user, and
+  anything that can read that environment, can read it; a separate
+  OS user/container or a secret-injection wrapper is needed to isolate it.
+- **Key copies outside the child are not inspected.** The gateway removes the
+  approval key variables from the upstream child's environment, drops other
+  child environment values containing the key and refuses a command line
+  that embeds it. A key copied into a policy file, log, report or other
+  process's environment is outside what the gateway can see; keep the key in
+  one secret store and do not reuse it for upstream credentials.
 - Python >= 3.10; no runtime dependencies, but not bundled in the Rust
   binary or release artifacts (`pip install -e gateway` from the checkout).
   CI runs the gateway tests on Linux only; paths, `chmod` and signals are

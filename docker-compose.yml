@@ -8,10 +8,19 @@ services:
       # Required: the server refuses to start on 0.0.0.0 without auth.
       # Run e.g. `KALASCAN_TOKEN=$(openssl rand -hex 32) docker compose up -d`.
       - KALASCAN_TOKEN=${KALASCAN_TOKEN:?set KALASCAN_TOKEN (openssl rand -hex 32)}
-    # Scan history is /app/kalascan.db inside the container and goes with it.
-    # To keep it, and to run without root: add KALASCAN_HOME=/data above,
-    # `user: "1000:1000"` and `volumes: ["./kalascan-data:/data"]`, with
-    # ./kalascan-data created first and owned by that user.
+      # The image runs as the unprivileged user kalascan (uid/gid 10001) and
+      # keeps kalascan.db in /data. The named volume below keeps scan history,
+      # users and the audit log across containers; a host bind mount must be
+      # writable by uid 10001 (or override `user:` to match its owner).
+      - KALASCAN_HOME=/data
+    volumes:
+      - kalascan-data:/data
+    # No `user:` needed: the image already defaults to non-root. The opt-in
+    # `--sandbox` pass needs Docker access (socket + CLI) for that user; see
+    # docs/web-ui-security.md before enabling it.
     restart: unless-stopped
     extra_hosts:
       - "host.docker.internal:host-gateway"
+
+volumes:
+  kalascan-data:
